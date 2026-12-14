@@ -407,7 +407,7 @@ impl Parameters for MainNetwork {
             NetworkUpgrade::Nu6_3 => Some(BlockHeight(3_428_143)),
             NetworkUpgrade::Zsa => None,
             NetworkUpgrade::Nu7 => Some(BlockHeight(3_543_405)),
-            NetworkUpgrade::Nu8 => None,
+            NetworkUpgrade::Nu8 => Some(BlockHeight(3_685_000)),
             #[cfg(zcash_unstable = "nutachyon")]
             NetworkUpgrade::NuTachyon => None,
         }
@@ -1253,20 +1253,32 @@ mod tests {
     }
 
     #[test]
-    fn nu8_activates_on_testnet_only() {
-        let activation = TEST_NETWORK
+    fn nu8_activation() {
+        let testnet_activation = TEST_NETWORK
             .activation_height(NetworkUpgrade::Nu8)
             .expect("NU8 has a Testnet activation height");
-        assert_eq!(activation, BlockHeight(4_726_000));
+        assert_eq!(testnet_activation, BlockHeight(4_726_000));
         assert_eq!(
-            BranchId::for_height(&TEST_NETWORK, activation - 1),
+            BranchId::for_height(&TEST_NETWORK, testnet_activation - 1),
             BranchId::Nu7,
         );
         assert_eq!(
-            BranchId::for_height(&TEST_NETWORK, activation),
+            BranchId::for_height(&TEST_NETWORK, testnet_activation),
             BranchId::Nu8,
         );
-        assert_eq!(MAIN_NETWORK.activation_height(NetworkUpgrade::Nu8), None);
+
+        let mainnet_activation = MAIN_NETWORK
+            .activation_height(NetworkUpgrade::Nu8)
+            .expect("NU8 has a Mainnet activation height");
+        assert_eq!(mainnet_activation, BlockHeight(3_685_000));
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, mainnet_activation - 1),
+            BranchId::Nu7,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, mainnet_activation),
+            BranchId::Nu8,
+        );
     }
 
     #[test]
@@ -1416,8 +1428,16 @@ mod tests {
             BranchId::Nu7,
         );
         assert_eq!(
-            BranchId::for_height(&MAIN_NETWORK, BlockHeight(10_000_000)),
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_684_999)),
             BranchId::Nu7,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(3_685_000)),
+            BranchId::Nu8,
+        );
+        assert_eq!(
+            BranchId::for_height(&MAIN_NETWORK, BlockHeight(10_000_000)),
+            BranchId::Nu8,
         );
     }
 }
