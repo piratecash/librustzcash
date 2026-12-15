@@ -30,54 +30,26 @@ impl super::Prover {
                 .unwrap_or(zcash_protocol::consensus::BranchId::Nu5),
         ) == u32::from(zcash_protocol::consensus::BranchId::Zsa);
 
-        let orchard_raw = {
-            #[cfg(feature = "zsa")]
-            if is_zsa {
-                let mut parsed = orchard
-                    .into_parsed_with_version_zsa(bundle_version, AnchorRequirement::Required)
-                    .map_err(OrchardError::Parser)?;
-                crate::orchard::verify_witnesses_root_to_anchor(
-                    &parsed.bundle,
-                    *parsed.bundle.anchor(),
-                )
-                .map_err(OrchardError::InconsistentWitness)?;
-                parsed
-                    .bundle
-                    .create_proof(pk, rng)
-                    .map_err(OrchardError::Prover)?;
-                parsed.reserialize()
-            } else {
-                let mut parsed = orchard
-                    .into_parsed_with_version(bundle_version, AnchorRequirement::Required)
-                    .map_err(OrchardError::Parser)?;
-                crate::orchard::verify_witnesses_root_to_anchor(
-                    &parsed.bundle,
-                    *parsed.bundle.anchor(),
-                )
-                .map_err(OrchardError::InconsistentWitness)?;
-                parsed
-                    .bundle
-                    .create_proof(pk, rng)
-                    .map_err(OrchardError::Prover)?;
-                parsed.reserialize()
-            }
-            #[cfg(not(feature = "zsa"))]
-            {
-                let mut parsed = orchard
-                    .into_parsed_with_version(bundle_version, AnchorRequirement::Required)
-                    .map_err(OrchardError::Parser)?;
-                crate::orchard::verify_witnesses_root_to_anchor(
-                    &parsed.bundle,
-                    *parsed.bundle.anchor(),
-                )
-                .map_err(OrchardError::InconsistentWitness)?;
-                parsed
-                    .bundle
-                    .create_proof(pk, rng)
-                    .map_err(OrchardError::Prover)?;
-                parsed.reserialize()
-            }
+        let prove_vanilla = |orchard: crate::orchard::Bundle, rng: R| {
+            let mut parsed = orchard
+                .into_parsed_with_version(bundle_version, AnchorRequirement::Required)
+                .map_err(OrchardError::Parser)?;
+            parsed.create_proof(pk, rng).map_err(OrchardError::Prover)?;
+            Ok::<_, OrchardError>(crate::orchard::Bundle::serialize_from(parsed))
         };
+
+        #[cfg(feature = "zsa")]
+        let orchard_raw = if is_zsa {
+            let mut parsed = orchard
+                .into_parsed_with_version_zsa(bundle_version, AnchorRequirement::Required)
+                .map_err(OrchardError::Parser)?;
+            parsed.create_proof(pk, rng).map_err(OrchardError::Prover)?;
+            crate::orchard::Bundle::serialize_from(parsed)
+        } else {
+            prove_vanilla(orchard, rng)?
+        };
+        #[cfg(not(feature = "zsa"))]
+        let orchard_raw = prove_vanilla(orchard, rng)?;
 
         Ok(Self {
             pczt: Pczt {
@@ -112,11 +84,7 @@ impl super::Prover {
             .into_ironwood_parsed(AnchorRequirement::Required)
             .map_err(IronwoodError::Parser)?;
 
-        crate::orchard::verify_witnesses_root_to_anchor(&parsed.bundle, *parsed.bundle.anchor())
-            .map_err(IronwoodError::InconsistentWitness)?;
-
         parsed
-            .bundle
             .create_proof(pk, rng)
             .map_err(IronwoodError::Prover)?;
 
@@ -126,7 +94,7 @@ impl super::Prover {
                 transparent,
                 sapling,
                 orchard,
-                ironwood: parsed.reserialize(),
+                ironwood: crate::orchard::Bundle::serialize_from(parsed),
                 issue,
             },
         })
@@ -136,8 +104,6 @@ impl super::Prover {
 /// Errors that can occur while creating Orchard proofs for a PCZT.
 #[derive(Debug)]
 pub enum OrchardError {
-    /// A non-zero-valued spend's `witness` does not root to the bundle's anchor.
-    InconsistentWitness(crate::orchard::AnchorConsistencyError),
     Parser(crate::orchard::ParseError),
     Prover(orchard::pczt::ProverError),
     /// The PCZT's consensus branch ID is unrecognized, or predates NU5 (under which
@@ -148,8 +114,6 @@ pub enum OrchardError {
 /// Errors that can occur while creating Ironwood proofs for a PCZT.
 #[derive(Debug)]
 pub enum IronwoodError {
-    /// A non-zero-valued spend's `witness` does not root to the bundle's anchor.
-    InconsistentWitness(crate::orchard::AnchorConsistencyError),
     Parser(crate::orchard::ParseError),
     Prover(orchard::pczt::ProverError),
 }
@@ -185,7 +149,9 @@ mod tests {
         pczt.orchard.actions.push(dummy_action());
 
         assert!(matches!(
-            Prover::new(pczt).create_orchard_proof(UnwrapErr(SysRng), proving_key()),
+            Prover::new(pczt)
+                .expect("valid PCZT")
+                .create_orchard_proof(UnwrapErr(SysRng), proving_key()),
             Err(OrchardError::Parser(
                 crate::orchard::ParseError::MissingAnchor
             ))
@@ -201,16 +167,18 @@ mod tests {
         pczt.ironwood.actions.push(dummy_action());
 
         assert!(matches!(
-            Prover::new(pczt).create_ironwood_proof(UnwrapErr(SysRng), proving_key()),
+            Prover::new(pczt)
+                .expect("valid PCZT")
+                .create_ironwood_proof(UnwrapErr(SysRng), proving_key()),
             Err(IronwoodError::Parser(
                 crate::orchard::ParseError::MissingAnchor
             ))
         ));
     }
 
-    /// An untouched, empty Orchard bundle has no actions, so parsing substitutes a
-    /// placeholder anchor even though the Prover requires the anchor to be set. Proving
-    /// such a bundle is a no-op, but the wire anchor must stay absent afterwards.
+    /// An untouched, empty Orchard bundle has no actions, so the Prover accepts its
+    /// absent anchor. Proving such a bundle is a no-op, and the wire anchor stays
+    /// absent afterwards.
     #[test]
     fn create_orchard_proof_preserves_absent_anchor_for_untouched_bundle() {
         let pczt = Creator::new(BranchId::Nu6_3.into(), 100, 133, None, None)
@@ -219,6 +187,7 @@ mod tests {
             .unwrap();
 
         let pczt = Prover::new(pczt)
+            .expect("valid PCZT")
             .create_orchard_proof(UnwrapErr(SysRng), proving_key())
             .unwrap()
             .finish();
@@ -241,6 +210,7 @@ mod tests {
             .unwrap();
 
         let pczt = Prover::new(pczt)
+            .expect("valid PCZT")
             .create_ironwood_proof(UnwrapErr(SysRng), proving_key())
             .unwrap()
             .finish();

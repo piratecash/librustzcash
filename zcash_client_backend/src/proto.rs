@@ -718,7 +718,7 @@ impl proposal::Proposal {
                             txid: utxo.outpoint().hash().to_vec(),
                             value_pool: proposal::ValuePool::Transparent.into(),
                             index: utxo.outpoint().n(),
-                            value: utxo.txout().value().into(),
+                            value: utxo.value().into(),
                         })),
                     })
                     .chain(step.shielded_inputs().iter().flat_map(|s_in| {
@@ -1146,13 +1146,10 @@ impl proposal::Proposal {
                 let proposed_version = self
                     .proposed_version
                     .map(|header| {
-                        if header == TxVersion::V5.header() {
-                            Ok(TxVersion::V5)
-                        } else if header == TxVersion::V6.header() {
-                            Ok(TxVersion::V6)
-                        } else {
-                            Err(ProposalDecodingError::ProposedVersionInvalid(header))
-                        }
+                        [TxVersion::V5, TxVersion::V6, TxVersion::V7]
+                            .into_iter()
+                            .find(|version| version.header() == header)
+                            .ok_or(ProposalDecodingError::ProposedVersionInvalid(header))
                     })
                     .transpose()?;
 

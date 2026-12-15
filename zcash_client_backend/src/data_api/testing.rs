@@ -11,12 +11,16 @@ use std::{
     time::Duration,
 };
 
+#[cfg(all(test, feature = "transparent-inputs"))]
+use {std::cell::RefCell, zcash_primitives::transaction::TxVersion};
+
 #[cfg(feature = "pczt")]
 use super::wallet::{create_pczt_from_proposal, extract_and_store_transaction_from_pczt};
 use assert_matches::assert_matches;
 use group::ff::Field;
 use incrementalmerkletree::{Marking, Position, Retention};
 use nonempty::NonEmpty;
+use proptest::prelude::*;
 use rand::{CryptoRng, Rng, RngExt, SeedableRng};
 use rand_chacha::ChaChaRng;
 use secrecy::{ExposeSecret, Secret, SecretVec};
@@ -29,7 +33,8 @@ use subtle::ConditionallySelectable;
 #[cfg(feature = "transparent-inputs")]
 use {
     super::{
-        CoinbaseFilter, TransactionsInvolvingAddress, TransparentBalances,
+        CoinbaseFilter, PqReceiverRequest, TransactionExpiry, TransactionsInvolvingAddress,
+        TransparentBalances,
         wallet::{
             input_selection::ShieldingSelector, propose_shielding, propose_shielding_coinbase,
             propose_shielding_to_pool, shield_transparent_funds,
@@ -40,7 +45,11 @@ use {
         address::{Script, TransparentAddress},
         bundle::OutPoint,
     },
-    zcash_keys::keys::transparent::{TransparentKeyScope, gap_limits::GapLimits},
+    zcash_address::unified::PqP2shReceiver,
+    zcash_keys::{
+        address::TransparentReceiver,
+        keys::transparent::{TransparentKeyScope, gap_limits::GapLimits, pq::PqKeyIndex},
+    },
     zcash_protocol::value::BalanceError,
 };
 
@@ -66,7 +75,9 @@ use zcash_primitives::{
 use zcash_proofs::prover::LocalTxProver;
 use zcash_protocol::{
     ShieldedPool,
-    consensus::{self, BlockHeight, Network, NetworkUpgrade, Parameters as _},
+    consensus::{
+        self, BlockHeight, H0, Network, NetworkUpgrade, Parameters as _, testing::arb_block_height,
+    },
     local_consensus::LocalNetwork,
     memo::{Memo, MemoBytes},
     value::{ZatBalance, Zatoshis},
@@ -148,6 +159,27 @@ pub mod sapling;
 pub mod orchard;
 #[cfg(feature = "transparent-inputs")]
 pub mod transparent;
+
+/// Returns a strategy for the expiry height field of a transaction.
+///
+/// Preconditions: None.
+///
+/// Inputs: None.
+///
+/// Outputs: the strategy. It generates zero, which [ZIP 203] specifies as a transaction that
+/// never expires, and the greatest height, each with a weight comparable to that of an
+/// arbitrary height.
+///
+/// Side effects: None.
+///
+/// [ZIP 203]: https://zips.z.cash/zip-0203
+pub fn arb_expiry_height_field() -> impl Strategy<Value = BlockHeight> {
+    prop_oneof![
+        Just(H0),
+        arb_block_height(),
+        Just(BlockHeight::from(u32::MAX)),
+    ]
+}
 
 /// Information about a transaction that the wallet is interested in.
 #[derive(Debug)]
@@ -1931,23 +1963,13 @@ impl TestBuilder<(), ()> {
     ///
     /// This is a fake network where Sapling through NU5 activate at the same height. We
     /// pick height 100,000 to be large enough to handle any hard-coded test offsets.
-    pub const DEFAULT_NETWORK: LocalNetwork = LocalNetwork {
-        overwinter: Some(BlockHeight::from_u32(1)),
-        sapling: Some(BlockHeight::from_u32(100_000)),
-        blossom: Some(BlockHeight::from_u32(100_000)),
-        heartwood: Some(BlockHeight::from_u32(100_000)),
-        canopy: Some(BlockHeight::from_u32(100_000)),
-        nu5: Some(BlockHeight::from_u32(100_000)),
-        nu6: None,
-        nu6_1: None,
-        nu6_2: None,
-        nu6_3: None,
-        zsa: None,
-        orchard_mode: zcash_protocol::consensus::OrchardMode::Normal,
-        nu7: None,
-        nu8: None,
-        #[cfg(zcash_unstable = "nutachyon")]
-        nu_tachyon: None,
+    pub const DEFAULT_NETWORK: LocalNetwork = match LocalNetwork::new(&[
+        (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
+        (NetworkUpgrade::Nu5, BlockHeight::from_u32(100_000)),
+    ]) {
+        Ok(network) => network,
+        // Evaluated at compile time, so this cannot be reached at run time.
+        Err(_) => panic!("the default network's upgrades activate in order"),
     };
 
     /// Constructs a new test environment builder.
@@ -3254,6 +3276,8 @@ pub struct MockWalletDb {
     account_ids: Vec<u32>,
     addresses_by_account: HashMap<u32, Vec<AddressInfo>>,
     ufvks_by_account: HashMap<u32, UnifiedFullViewingKey>,
+    #[cfg(all(test, feature = "transparent-inputs"))]
+    transparent_metadata: HashMap<(u32, TransparentReceiver), TransparentAddressMetadata>,
 }
 
 impl MockWalletDb {
@@ -3267,6 +3291,8 @@ impl MockWalletDb {
             account_ids: vec![],
             addresses_by_account: HashMap::new(),
             ufvks_by_account: HashMap::new(),
+            #[cfg(all(test, feature = "transparent-inputs"))]
+            transparent_metadata: HashMap::new(),
         }
     }
 
@@ -3296,6 +3322,17 @@ impl MockWalletDb {
         }
         wallet.account_ids.sort_unstable();
         wallet
+    }
+
+    #[cfg(all(test, feature = "transparent-inputs"))]
+    pub(crate) fn add_transparent_metadata(
+        &mut self,
+        account: u32,
+        receiver: TransparentReceiver,
+        metadata: TransparentAddressMetadata,
+    ) {
+        self.transparent_metadata
+            .insert((account, receiver), metadata);
     }
 }
 
@@ -3571,7 +3608,7 @@ impl WalletRead for MockWalletDb {
     fn get_transparent_receiver_accounts(
         &self,
     ) -> Result<
-        HashMap<TransparentAddress, (Self::AccountId, Option<TransparentKeyScope>)>,
+        HashMap<TransparentReceiver, (Self::AccountId, Option<TransparentKeyScope>)>,
         Self::Error,
     > {
         Ok(HashMap::new())
@@ -3583,7 +3620,7 @@ impl WalletRead for MockWalletDb {
         _account: Self::AccountId,
         _include_change: bool,
         _include_standalone: bool,
-    ) -> Result<HashMap<TransparentAddress, TransparentAddressMetadata>, Self::Error> {
+    ) -> Result<HashMap<TransparentReceiver, TransparentAddressMetadata>, Self::Error> {
         Ok(HashMap::new())
     }
 
@@ -3601,16 +3638,23 @@ impl WalletRead for MockWalletDb {
     fn get_transparent_address_metadata(
         &self,
         _account: Self::AccountId,
-        _address: &TransparentAddress,
+        _address: &TransparentReceiver,
     ) -> Result<Option<TransparentAddressMetadata>, Self::Error> {
-        Ok(None)
+        #[cfg(test)]
+        let metadata = self
+            .transparent_metadata
+            .get(&(_account, *_address))
+            .cloned();
+        #[cfg(not(test))]
+        let metadata = None;
+        Ok(metadata)
     }
 
     #[cfg(feature = "transparent-inputs")]
     fn get_transparent_addresses_metadata(
         &self,
         _account: Self::AccountId,
-        addresses: &[TransparentAddress],
+        addresses: &[TransparentReceiver],
     ) -> Result<Vec<Option<TransparentAddressMetadata>>, Self::Error> {
         Ok(vec![None; addresses.len()])
     }
@@ -3627,6 +3671,14 @@ impl WalletRead for MockWalletDb {
     #[cfg(feature = "transparent-inputs")]
     fn utxo_query_height(&self, _account: Self::AccountId) -> Result<BlockHeight, Self::Error> {
         Ok(BlockHeight::from(0u32))
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn pq_p2sh_receiver_request(
+        &self,
+        _account_id: Self::AccountId,
+    ) -> Result<Option<PqReceiverRequest<Self::AccountId>>, Self::Error> {
+        Ok(None)
     }
 
     fn transaction_data_requests(&self) -> Result<Vec<TransactionDataRequest>, Self::Error> {
@@ -3862,6 +3914,7 @@ impl WalletWrite for MockWalletDb {
         &mut self,
         _account_id: <Self as WalletRead>::AccountId,
         _n: usize,
+        _expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
         Err(())
@@ -3872,9 +3925,20 @@ impl WalletWrite for MockWalletDb {
         &mut self,
         _account_id: <Self as WalletRead>::AccountId,
         _n: usize,
+        _expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
         Err(())
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    fn store_pq_p2sh_receivers(
+        &mut self,
+        _account_id: <Self as WalletRead>::AccountId,
+        _start: PqKeyIndex,
+        _receivers: &[PqP2shReceiver],
+    ) -> Result<(), <Self as WalletRead>::Error> {
+        Ok(())
     }
 
     #[cfg(feature = "zip-48")]
@@ -3882,6 +3946,7 @@ impl WalletWrite for MockWalletDb {
         &mut self,
         _account_id: <Self as WalletRead>::AccountId,
         addresses: &[TransparentAddress],
+        _expiry: TransactionExpiry,
     ) -> Result<Vec<Option<NonHardenedChildIndex>>, <Self as WalletRead>::Error> {
         Ok(vec![None; addresses.len()])
     }
@@ -4185,6 +4250,14 @@ pub struct FixedNotes {
     exclude_handling: FilterHandling,
     selection_limit: Option<usize>,
     selections: Cell<usize>,
+    #[cfg(all(test, feature = "transparent-inputs"))]
+    transparent: Option<FixedTransparentOutputs>,
+}
+
+#[cfg(all(test, feature = "transparent-inputs"))]
+struct FixedTransparentOutputs {
+    outputs: Vec<WalletTransparentOutput<u32>>,
+    gathers: RefCell<Vec<Option<Vec<TransparentReceiver>>>>,
 }
 
 impl FixedNotes {
@@ -4215,7 +4288,26 @@ impl FixedNotes {
             exclude_handling: FilterHandling::Honored,
             selection_limit: None,
             selections: Cell::new(0),
+            #[cfg(all(test, feature = "transparent-inputs"))]
+            transparent: None,
         }
+    }
+
+    #[cfg(all(test, feature = "transparent-inputs"))]
+    pub(crate) fn with_transparent_outputs(
+        mut self,
+        outputs: Vec<WalletTransparentOutput<u32>>,
+    ) -> Self {
+        self.transparent = Some(FixedTransparentOutputs {
+            outputs,
+            gathers: RefCell::default(),
+        });
+        self
+    }
+
+    #[cfg(all(test, feature = "transparent-inputs"))]
+    pub(crate) fn transparent_gathers(&self) -> Vec<Option<Vec<TransparentReceiver>>> {
+        self.transparent.as_ref().unwrap().gathers.borrow().clone()
     }
 
     /// Returns the source with the `sources` argument of the selection methods ignored, so
@@ -4300,6 +4392,47 @@ impl InputSource for FixedNotes {
     type Error = FixedNotesError;
     type AccountId = u32;
     type NoteRef = u32;
+
+    #[cfg(all(test, feature = "transparent-inputs"))]
+    fn select_spendable_transparent_outputs(
+        &self,
+        account: Self::AccountId,
+        _target_height: TargetHeight,
+        _tx_version: TxVersion,
+        _confirmations_policy: ConfirmationsPolicy,
+        _output_filter: CoinbaseFilter,
+        address_allow_list: Option<&[TransparentReceiver]>,
+        target_value: TargetValue,
+        max_inputs: usize,
+        _fee_rule: &StandardFeeRule,
+        _lock_filter: LockFilter<'_>,
+    ) -> Result<Vec<WalletTransparentOutput<Self::AccountId>>, Self::Error> {
+        let transparent = self
+            .transparent
+            .as_ref()
+            .ok_or(FixedNotesError::Unsupported)?;
+        transparent
+            .gathers
+            .borrow_mut()
+            .push(address_allow_list.map(<[_]>::to_vec));
+        let mut selected = vec![];
+        let mut total = Zatoshis::ZERO;
+        for output in &transparent.outputs {
+            if selected.len() == max_inputs
+                || matches!(target_value, TargetValue::AtLeast(target) if total >= target)
+            {
+                break;
+            }
+            if output.recipient_account() == Some(&account)
+                && address_allow_list.is_none_or(|allowed| allowed.contains(&output.recipient()))
+            {
+                // This gather ignores fees: the proposal loop must retry with a higher target.
+                total = (total + output.value()).unwrap();
+                selected.push(output.clone());
+            }
+        }
+        Ok(selected)
+    }
 
     fn get_spendable_note(
         &self,

@@ -1,7 +1,7 @@
 [package]
 name = "zcash_primitives"
 description = "Rust implementations of the Zcash primitives"
-version = "0.32.0-pre.0"
+version = "0.32.0"
 authors = [
     "Jack Grigg <jack@z.cash>",
     "Kris Nuttycombe <kris@electriccoin.co>"
@@ -88,12 +88,16 @@ sapling = { workspace = true, features = ["test-dependencies"] }
 orchard = { workspace = true, features = ["test-dependencies"] }
 zcash_protocol = { workspace = true, features = ["local-consensus", "test-dependencies"] }
 zip32.workspace = true
-zpq-blake2-160 = { version = "=0.4.0-rc.2", default-features = false, features = ["sign"] }
+zpq-blake2-160 = { version = "0.4", default-features = false, features = ["sign"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 pprof = { version = "0.15", features = ["criterion", "flamegraph"] }
 
 [features]
+## Enables carrying explicit V7 fee and ZIP 233 amounts through PCZT construction.
+## This API accompanies the unstable PCZT v3 encoding.
+unstable-pczt-v3 = []
+
 default = ["multicore", "std", "circuits", "zsa"]
 std = [
     "document-features",

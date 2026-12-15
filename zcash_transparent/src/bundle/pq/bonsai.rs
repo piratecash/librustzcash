@@ -153,6 +153,16 @@ impl PublicKey {
     }
 }
 
+/// Returns the encoded key if `body` is the single-key body of a Bonsai key, as
+/// [`PublicKey::single_key_body`] produces it, or `None` otherwise.
+#[cfg(any(test, feature = "transparent-inputs"))]
+pub(crate) fn parse_single_key_body(body: &[u8]) -> Option<&[u8; PUBLIC_KEY_BYTES]> {
+    match body {
+        [PUSH_PUBLIC_KEY, key @ .., OP_CHECKPQSIG] => key.try_into().ok(),
+        _ => None,
+    }
+}
+
 /// Returns whether `signature` is the signature of `signature_digest` under `public_key`
 /// and [`SIGNING_CONTEXT`].
 #[cfg(feature = "pq-verification")]
@@ -313,10 +323,12 @@ impl SigningKey {
             KeyMode::Regular => zpq_blake2_160::KeyMode::Regular,
             KeyMode::HighVolume => zpq_blake2_160::KeyMode::Custody,
         };
-        // The scheme erases the copy of the secret that it receives.
+        // The scheme's constructor erases the buffer that it receives, so it is given a
+        // copy and `secret` keeps its bytes.
+        let mut scheme_secret = secret.0.clone();
         Self(zpq_blake2_160::SigningKey::from_seed(
             scheme_mode,
-            *secret.0,
+            &mut scheme_secret,
             *public_seed,
         ))
     }
@@ -357,12 +369,147 @@ impl fmt::Debug for SigningKey {
     }
 }
 
+/// Strategies for Bonsai keys.
+#[cfg(any(test, feature = "test-dependencies"))]
+pub mod testing {
+    use proptest::prelude::*;
+
+    use super::{PUBLIC_KEY_BYTES, PublicKey};
+
+    /// Generates a public key with arbitrary encoding bytes.
+    ///
+    /// The bytes are not checked to be the output of key generation.
+    pub fn arb_public_key() -> impl Strategy<Value = PublicKey> {
+        any::<[u8; PUBLIC_KEY_BYTES]>().prop_map(PublicKey::from_array)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use alloc::format;
+    use alloc::{format, vec::Vec};
+    use core::ops::Range;
 
-    use super::{KeyMode, LengthError, PUBLIC_KEY_BYTES, PublicKey, SIGNATURE_BYTES, Signature};
+    use proptest::{collection::vec, prelude::*};
+    use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
+
+    use super::{
+        KeyMode, LengthError, PUBLIC_KEY_BYTES, PublicKey, SIGNATURE_BYTES, SINGLE_KEY_BODY_BYTES,
+        Signature, parse_single_key_body, testing::arb_public_key,
+    };
     use crate::bundle::pq::Commitment;
+
+    /// The positions of the key in a single-key body: after the push opcode, before
+    /// `OP_CHECKPQSIG`.
+    const KEY_POSITIONS: Range<usize> = 1..1 + PUBLIC_KEY_BYTES;
+
+    /// The longest arbitrary body generated, covering bodies shorter and longer than a
+    /// single-key body.
+    const MAX_ARBITRARY_BODY_BYTES: usize = 2 * SINGLE_KEY_BODY_BYTES;
+
+    /// One edit to a single-key body: XOR one byte with a nonzero mask, add a byte at
+    /// either end, or drop the byte at either end.
+    #[derive(Clone, Copy, Debug)]
+    enum Edit {
+        Flip(usize, u8),
+        Prepend(u8),
+        Append(u8),
+        DropFirst,
+        DropLast,
+    }
+
+    impl Edit {
+        fn apply(self, body: &[u8]) -> Vec<u8> {
+            let mut edited = body.to_vec();
+            match self {
+                Edit::Flip(index, mask) => edited[index] ^= mask,
+                Edit::Prepend(byte) => edited.insert(0, byte),
+                Edit::Append(byte) => edited.push(byte),
+                Edit::DropFirst => {
+                    edited.remove(0);
+                }
+                Edit::DropLast => {
+                    edited.pop();
+                }
+            }
+            edited
+        }
+
+        /// Whether the edited body is still the single-key body of some key.
+        fn keeps_template(self) -> bool {
+            matches!(self, Edit::Flip(index, _) if KEY_POSITIONS.contains(&index))
+        }
+    }
+
+    /// Generates an edit to a single-key body, mostly single-byte changes.
+    fn arb_edit() -> impl Strategy<Value = Edit> {
+        prop_oneof![
+            4 => (0..SINGLE_KEY_BODY_BYTES, 1..=u8::MAX)
+                .prop_map(|(index, mask)| Edit::Flip(index, mask)),
+            1 => any::<u8>().prop_map(Edit::Prepend),
+            1 => any::<u8>().prop_map(Edit::Append),
+            1 => Just(Edit::DropFirst),
+            1 => Just(Edit::DropLast),
+        ]
+    }
+
+    proptest! {
+        /// Parsing undoes encoding: `parse . encode = id`.
+        #[test]
+        fn parse_single_key_body_inverts_single_key_body(exp_public_key in arb_public_key()) {
+            let body = exp_public_key.single_key_body();
+            prop_assert_eq!(parse_single_key_body(&body), Some(exp_public_key.as_bytes()));
+        }
+
+        /// Among the bodies one edit away from an encoding, parsing accepts exactly the
+        /// encodings, and encoding what it returns gives the body back:
+        /// `encode . parse` is the identity where `parse` is defined.
+        #[test]
+        fn parse_single_key_body_accepts_exactly_the_encoded_near_misses(
+            public_key in arb_public_key(),
+            edit in arb_edit(),
+        ) {
+            let edited = edit.apply(&public_key.single_key_body());
+            let parsed = parse_single_key_body(&edited);
+            let exp_accepted = edit.keeps_template();
+            prop_assert_eq!(parsed.is_some(), exp_accepted);
+            if let Some(key) = parsed {
+                prop_assert_eq!(&PublicKey::from_array(*key).single_key_body()[..], &edited[..]);
+            }
+        }
+
+        /// `encode . parse` is the identity where `parse` is defined, on arbitrary bodies.
+        #[test]
+        fn parse_single_key_body_accepts_only_encoded_bodies(
+            body in vec(any::<u8>(), 0..=MAX_ARBITRARY_BODY_BYTES),
+        ) {
+            if let Some(key) = parse_single_key_body(&body) {
+                prop_assert_eq!(&PublicKey::from_array(*key).single_key_body()[..], &body[..]);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_single_key_body_rejects_other_bodies() {
+        let body = PublicKey::from_array([7; PUBLIC_KEY_BYTES]).single_key_body();
+        assert_eq!(parse_single_key_body(&[]), None);
+        assert_eq!(
+            parse_single_key_body(&body[..SINGLE_KEY_BODY_BYTES - 1]),
+            None
+        );
+
+        let mut longer = [7; SINGLE_KEY_BODY_BYTES + 1];
+        longer[0] = body[0];
+        longer[SINGLE_KEY_BODY_BYTES] = OP_CHECKPQSIG;
+        assert_eq!(parse_single_key_body(&longer), None);
+
+        let mut other_push = body;
+        other_push[0] += 1;
+        assert_eq!(parse_single_key_body(&other_push), None);
+
+        let mut other_check = body;
+        other_check[SINGLE_KEY_BODY_BYTES - 1] = OP_CHECKPQSIGVERIFY;
+        assert_eq!(parse_single_key_body(&other_check), None);
+    }
 
     #[test]
     fn single_key_body_matches_the_zip_273_worked_example() {

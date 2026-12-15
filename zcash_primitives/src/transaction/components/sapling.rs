@@ -1038,7 +1038,7 @@ mod tests {
 #[cfg(test)]
 mod zip212_tests {
     use zcash_protocol::consensus::{
-        BlockHeight, MAIN_NETWORK, NetworkUpgrade, OrchardMode, Parameters, ZIP212_GRACE_PERIOD,
+        BlockHeight, MAIN_NETWORK, NetworkUpgrade, Parameters, ZIP212_GRACE_PERIOD,
     };
     use zcash_protocol::local_consensus::LocalNetwork;
 
@@ -1071,34 +1071,16 @@ mod zip212_tests {
 
     #[test]
     fn grace_period_ends_at_nu5_when_nu5_comes_first() {
-        let h = Some(BlockHeight::from_u32(1));
-        let regtest = LocalNetwork {
-            overwinter: h,
-            sapling: h,
-            blossom: h,
-            heartwood: h,
-            canopy: h,
-            nu5: h,
-            nu6: h,
-            nu6_1: h,
-            nu6_2: h,
-            nu6_3: h,
-            zsa: None,
-            orchard_mode: OrchardMode::Normal,
-            nu7: None,
-            nu8: None,
-            #[cfg(zcash_unstable = "nutachyon")]
-            nu_tachyon: None,
-        };
+        let h = BlockHeight::from_u32(1);
+        let regtest = LocalNetwork::new(&[(NetworkUpgrade::Nu6_3, h)])
+            .expect("one step is in activation order");
         assert_eq!(
             zip212_enforcement(&regtest, BlockHeight::from_u32(1)),
             Zip212Enforcement::On
         );
         // Without NU5 the grace period runs its full length.
-        let no_nu5 = LocalNetwork {
-            nu5: None,
-            ..regtest
-        };
+        let no_nu5 = LocalNetwork::new(&[(NetworkUpgrade::Canopy, h)])
+            .expect("one step is in activation order");
         assert_eq!(
             zip212_enforcement(&no_nu5, BlockHeight::from_u32(1)),
             Zip212Enforcement::GracePeriod

@@ -13,7 +13,7 @@ use transparent::{
     sighash::TransparentSigningContext,
 };
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId},
+    consensus::{BlockHeight, BranchId, NetworkUpgrade, Parameters as _, TEST_NETWORK},
     local_consensus::LocalNetwork,
     value::{BalanceError, MAX_MONEY, Zatoshis, testing::arb_zatoshis},
 };
@@ -76,24 +76,11 @@ fn pq_coinbase_outputs_are_counted_and_activation_is_contextual() {
         decoded.check_v7_consensus_rules(),
         Err(super::V7ConsensusError::CoinbaseTransparentInputs { .. })
     ));
-    let network = LocalNetwork {
-        overwinter: None,
-        sapling: None,
-        blossom: None,
-        heartwood: None,
-        canopy: None,
-        nu5: None,
-        nu6: None,
-        nu6_1: None,
-        nu6_2: None,
-        nu6_3: None,
-        nu7: Some(BlockHeight::from_u32(1)),
-        nu8: Some(BlockHeight::from_u32(100)),
-        #[cfg(zcash_unstable = "nutachyon")]
-        nu_tachyon: None,
-        zsa: None,
-        orchard_mode: zcash_protocol::consensus::OrchardMode::Normal,
-    };
+    let network = LocalNetwork::new(&[
+        (NetworkUpgrade::Nu7, BlockHeight::from_u32(1)),
+        (NetworkUpgrade::Nu8, BlockHeight::from_u32(100)),
+    ])
+    .expect("the activation heights are in activation order");
     assert!(
         bytes
             .validate_v7_at(&network, BlockHeight::from_u32(99))
@@ -991,7 +978,7 @@ fn pq_value_balance_and_fees_count_both_kinds() {
         u32::MAX,
     )
     .unwrap();
-    assert_eq!(InputSize::from(&input), InputSize::Known(7904));
+    assert_eq!(InputSize::from(&input), InputSize::Pq(7904));
     assert_eq!(pq::OUTPUT_BYTES, 42);
     let params = zcash_protocol::consensus::MAIN_NETWORK;
     let height = BlockHeight::from_u32(100);
@@ -1007,9 +994,28 @@ fn pq_value_balance_and_fees_count_both_kinds() {
             0,
         )
         .unwrap();
+    // Before NU8, the 7904 PQ input bytes count at full weight: ceiling(7904 / 150) = 53.
     assert_eq!(
         fee,
         (zip317::marginal_fee(&params, height) * 53usize).unwrap()
+    );
+    // From NU8, they count at one fifth weight: ceiling(7904 / 800) = 10.
+    let nu8 = TEST_NETWORK.activation_height(NetworkUpgrade::Nu8).unwrap();
+    let fee = zip317::FeeRule::standard()
+        .fee_required(
+            &TEST_NETWORK,
+            nu8,
+            [InputSize::from(&input)],
+            [pq::OUTPUT_BYTES],
+            0,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+    assert_eq!(
+        fee,
+        (zip317::marginal_fee(&TEST_NETWORK, nu8) * 10usize).unwrap()
     );
 }
 

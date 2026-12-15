@@ -7,10 +7,14 @@ use core::{cell::RefCell, marker::PhantomData};
 
 use rand_core::{CryptoRng, Rng};
 
+use ::transparent::{
+    bundle::pq::verification::{BonsaiSignatureChecker, SpendError},
+    sighash::TransparentAuthorizingContext,
+};
 #[cfg(feature = "zsa")]
 use zcash_primitives::transaction::TransactionData;
 use zcash_primitives::transaction::{
-    Authorization, Transaction, TxVersion,
+    Authorization, Transaction, TxVersion, V7ConsensusError,
     sighash::{PrecomputedSighashData, SignableInput, V7SighashData, V7SignatureContext},
 };
 
@@ -139,6 +143,15 @@ impl<'a> TransactionExtractor<'a> {
     /// validation of the extracted transaction.
     ///
     /// Returns [`Error::Transaction`] if the transaction cannot be serialized.
+    /// Returns [`Error::V7Consensus`] for errors from
+    /// [`TransactionData::check_v7_consensus_rules`](zcash_primitives::transaction::TransactionData::check_v7_consensus_rules).
+    /// Earlier PCZT validation,
+    /// including expiry-height validation, returns [`Error::Extract`].
+    /// Returns [`Error::PqContextMismatch`] if the outpoint of a PQ input differs from
+    /// the outpoint of its spent coin in the extracted transparent bundle.
+    /// Returns [`Error::PqSpend`] if the input script of a PQ input does not authorize
+    /// the spend of its coin.
+    /// Block- and UTXO-context checks remain the caller's responsibility.
     pub fn extract<R: Rng + CryptoRng>(self, mut rng: R) -> Result<Transaction, Error> {
         let Self {
             pczt,
@@ -152,9 +165,12 @@ impl<'a> TransactionExtractor<'a> {
         #[cfg(feature = "zsa")]
         let signed_issue = pczt.issue.to_signed();
 
+        // Checked here but reported after the bundle-independent extraction checks.
+        let sighashes = pczt.validate_v7_sighashes();
         let crate::ParsedPczt { tx_data, .. } = pczt.extract_tx_data::<Unbound, Error>(
             crate::common::AnchorRequirement::Required,
             |t| {
+                sighashes.map_err(Error::InvalidPczt)?;
                 t.extract()
                     .map_err(|e| Error::Transparent(TransparentError::Extract(e)))
             },
@@ -188,8 +204,33 @@ impl<'a> TransactionExtractor<'a> {
         // version 7; version 7 gives each Spend, action and binding signature its own
         // digest, so compute those before the transaction is consumed.
         let (tx_data, sighashes) = if tx_data.version() == TxVersion::V7 {
+            tx_data
+                .check_v7_consensus_rules()
+                .map_err(Error::V7Consensus)?;
             let sighash_data = V7SighashData::from_authorizing_context(&tx_data, &())
                 .map_err(crate::ExtractError::Digest)?;
+            if let Some(bundle) = tx_data.transparent_bundle() {
+                let spent_pq_outputs = bundle.authorization().spent_pq_outputs();
+                for (index, (input, (prevout, coin))) in
+                    bundle.pq_inputs().iter().zip(spent_pq_outputs).enumerate()
+                {
+                    if input.prevout() != prevout {
+                        return Err(Error::PqContextMismatch { index });
+                    }
+                    let digest = sighash_data
+                        .signature_hash(&V7SignatureContext::Pq { index })
+                        .map_err(crate::ExtractError::Sighash)?;
+                    coin.verify_spend(
+                        input.script_sig(),
+                        &BonsaiSignatureChecker::new(
+                            *digest.as_ref(),
+                            tx_data.lock_time(),
+                            input.sequence(),
+                        ),
+                    )
+                    .map_err(|error| Error::PqSpend { index, error })?;
+                }
+            }
             let sighashes = ExtractorSighashes::V7 {
                 sapling: tx_data
                     .sapling_bundle()
@@ -432,17 +473,98 @@ impl Authorization for Unbound {
 }
 
 /// Errors that can occur while extracting a transaction from a PCZT.
+///
+/// Match with a fallback arm to handle additional errors:
+///
+/// ```
+/// use pczt::roles::tx_extractor::Error;
+///
+/// fn describe(error: &Error) -> &'static str {
+///     match error {
+///         Error::SaplingRequired => "Sapling verifying keys are required",
+///         _ => "Transaction extraction failed",
+///     }
+/// }
+/// ```
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
+    /// The PCZT violates a transaction-wide invariant.
+    InvalidPczt(crate::ValidationError),
     Extract(crate::ExtractError),
     Ironwood(IronwoodError),
     Orchard(OrchardError),
     Sapling(SaplingError),
     SaplingRequired,
+    /// A PQ input's outpoint does not match the spent-coin context.
+    PqContextMismatch {
+        /// The position of the input in the list of PQ inputs.
+        index: usize,
+    },
+    /// A PQ input's final script does not authorize its spent coin.
+    PqSpend {
+        /// The position of the input in the list of PQ inputs.
+        index: usize,
+        /// The reason that the script does not authorize the spend.
+        error: SpendError,
+    },
     SighashMismatch,
     /// The extracted transaction cannot be serialized.
     Transaction(corez::io::Error),
     Transparent(TransparentError),
+    /// An error from
+    /// [`TransactionData::check_v7_consensus_rules`](zcash_primitives::transaction::TransactionData::check_v7_consensus_rules).
+    ///
+    /// Earlier PCZT validation errors, including invalid expiry heights, use [`Error::Extract`].
+    V7Consensus(V7ConsensusError),
+}
+
+impl Error {
+    /// Reports whether this extraction error is a transaction-local V7 consensus
+    /// violation.
+    ///
+    /// - **Preconditions:** None.
+    /// - **Inputs:** None.
+    /// - **Outputs:** `true` for these errors:
+    ///   - [`Error::V7Consensus`], from
+    ///     [`TransactionData::check_v7_consensus_rules`](zcash_primitives::transaction::TransactionData::check_v7_consensus_rules);
+    ///   - [`ExtractError::V7NotActivated`](crate::ExtractError::V7NotActivated):
+    ///     the consensus branch does not permit V7 transactions;
+    ///   - [`ExtractError::InvalidExpiryHeight`](crate::ExtractError::InvalidExpiryHeight):
+    ///     the expiry height is above the V7 bound;
+    ///   - [`ExtractError::TransparentValueBalance`](crate::ExtractError::TransparentValueBalance):
+    ///     a transparent output or the combined output total exceeds MAX_MONEY;
+    ///   - [`ExtractError::TooManySignatureIndices`](crate::ExtractError::TooManySignatureIndices):
+    ///     a pool has more signatures than V7 signature indices can address;
+    ///   - [`ExtractError::TooManyPqSignatureIndices`](crate::ExtractError::TooManyPqSignatureIndices):
+    ///     the PQ transparent list exceeds the same signature index range;
+    ///   - [`ExtractError::TransactionBalance`](crate::ExtractError::TransactionBalance)
+    ///     with `ValueImbalance` or `FeeOutOfRange`: the value balances do not
+    ///     give a fee in the monetary range, or do not match the stored fee.
+    ///
+    ///   `false` for every other error, including PCZT format and completeness
+    ///   errors, invalid spent-coin value metadata
+    ///   ([`ValidationError::ValueOutOfRange`](crate::ValidationError::ValueOutOfRange)
+    ///   for the transparent pool), and failed proof or signature verification. A
+    ///   `false` result does not show that the transaction is valid.
+    /// - **Side effects:** None.
+    pub fn is_v7_consensus_violation(&self) -> bool {
+        matches!(
+            self,
+            Self::V7Consensus(_)
+                | Self::Extract(
+                    crate::ExtractError::V7NotActivated
+                        | crate::ExtractError::InvalidExpiryHeight
+                        | crate::ExtractError::TransparentValueBalance(_)
+                        | crate::ExtractError::TooManySignatureIndices { .. }
+                        | crate::ExtractError::TooManyPqSignatureIndices { .. }
+                        | crate::ExtractError::TransactionBalance(
+                            zcash_primitives::transaction::TransactionBalanceError::ValueImbalance
+                                | zcash_primitives::transaction::TransactionBalanceError::FeeOutOfRange(_)
+                        )
+                )
+        )
+    }
 }
 
 impl From<crate::ExtractError> for Error {

@@ -5,9 +5,10 @@ use alloc::vec::Vec;
 use bip32::ChildNumber;
 use zcash_script::script;
 
+use crate::bundle::pq::{self, bonsai};
 use crate::sighash::SighashType;
 
-use super::{Bip32Derivation, Bundle, Input, Output};
+use super::{Bip32Derivation, Bundle, Input, Output, PqInput, PqKeyOrigin, PqOutput};
 
 /// Maximum size of a script push-value (`LargeValue::MAX_SIZE`, 520 bytes).
 /// `partial_signatures` entries are pushed as single script elements during
@@ -21,7 +22,136 @@ const LOCKTIME_THRESHOLD: u32 = 500_000_000;
 impl<V> Bundle<V> {
     /// Parses a PCZT bundle from its component parts.
     pub fn parse(inputs: Vec<Input<V>>, outputs: Vec<Output<V>>) -> Result<Self, ParseError> {
-        Ok(Self { inputs, outputs })
+        Self::parse_with_pq(inputs, outputs, Vec::new(), Vec::new())
+    }
+
+    /// Parses both legacy and post-quantum transparent components.
+    pub fn parse_with_pq(
+        inputs: Vec<Input<V>>,
+        outputs: Vec<Output<V>>,
+        pq_inputs: Vec<PqInput<V>>,
+        pq_outputs: Vec<PqOutput<V>>,
+    ) -> Result<Self, ParseError> {
+        Ok(Self {
+            inputs,
+            outputs,
+            pq_inputs,
+            pq_outputs,
+        })
+    }
+}
+
+fn check_lock_times(
+    required_time_lock_time: Option<u32>,
+    required_height_lock_time: Option<u32>,
+) -> Result<(), ParseError> {
+    match required_time_lock_time {
+        None | Some(LOCKTIME_THRESHOLD..) => Ok(()),
+        Some(_) => Err(ParseError::InvalidRequiredTimeLocktime),
+    }?;
+    match required_height_lock_time {
+        None | Some(1..LOCKTIME_THRESHOLD) => Ok(()),
+        Some(_) => Err(ParseError::InvalidRequiredHeightLocktime),
+    }
+}
+
+fn check_pq_format(format: u8, scheme: u8) -> Result<(pq::Format, pq::Scheme), ParseError> {
+    if format != pq::Format::V0.to_byte() {
+        return Err(ParseError::InvalidPqFormat);
+    }
+    if scheme != pq::Scheme::BONSAI.to_byte() {
+        return Err(ParseError::InvalidPqScheme);
+    }
+    Ok((pq::Format::V0, pq::Scheme::BONSAI))
+}
+
+impl<V: TryFrom<u64>> PqInput<V> {
+    /// Parses a PQ input, rejecting invalid value, format, scheme, or lock times.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse(
+        prevout_txid: [u8; 32],
+        prevout_index: u32,
+        sequence: Option<u32>,
+        required_time_lock_time: Option<u32>,
+        required_height_lock_time: Option<u32>,
+        input_script: Option<Vec<u8>>,
+        value: u64,
+        format: u8,
+        scheme: u8,
+        commitment: [u8; 32],
+        body: Option<Vec<u8>>,
+        partial_signatures: BTreeMap<[u8; bonsai::PUBLIC_KEY_BYTES], [u8; bonsai::SIGNATURE_BYTES]>,
+        key_origins: BTreeMap<[u8; bonsai::PUBLIC_KEY_BYTES], PqKeyOrigin>,
+        proprietary: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, ParseError> {
+        check_lock_times(required_time_lock_time, required_height_lock_time)?;
+        let (format, scheme) = check_pq_format(format, scheme)?;
+        Ok(Self {
+            prevout_txid,
+            prevout_index,
+            sequence,
+            required_time_lock_time,
+            required_height_lock_time,
+            input_script,
+            value: V::try_from(value).map_err(|_| ParseError::InvalidValue)?,
+            format,
+            scheme,
+            commitment: pq::Commitment::from_bytes(commitment),
+            body,
+            partial_signatures,
+            key_origins,
+            proprietary,
+        })
+    }
+}
+
+impl<V: TryFrom<u64>> PqOutput<V> {
+    /// Parses a PQ output, rejecting an invalid value, format, or scheme.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse(
+        value: u64,
+        format: u8,
+        scheme: u8,
+        commitment: [u8; 32],
+        body: Option<Vec<u8>>,
+        key_origins: BTreeMap<[u8; bonsai::PUBLIC_KEY_BYTES], PqKeyOrigin>,
+        user_address: Option<String>,
+        proprietary: BTreeMap<String, Vec<u8>>,
+    ) -> Result<Self, ParseError> {
+        let (format, scheme) = check_pq_format(format, scheme)?;
+        Ok(Self {
+            value: V::try_from(value).map_err(|_| ParseError::InvalidValue)?,
+            format,
+            scheme,
+            commitment: pq::Commitment::from_bytes(commitment),
+            body,
+            key_origins,
+            user_address,
+            proprietary,
+        })
+    }
+}
+
+impl PqKeyOrigin {
+    /// Parses a PQ key origin without rejecting other registered ZIP 32 paths.
+    ///
+    /// `path` holds the unhardened path elements after `zip_number`, from the coin type to
+    /// the key index. A caller checks them with `PqKeyOrigin::check`, which the
+    /// `pq-verification` feature enables.
+    pub fn parse(
+        seed_fingerprint: [u8; 32],
+        zip_number: u32,
+        path: Vec<u32>,
+        scheme: u8,
+        mode: u8,
+    ) -> Self {
+        Self {
+            seed_fingerprint,
+            zip_number,
+            path,
+            scheme,
+            mode,
+        }
     }
 }
 
@@ -49,15 +179,7 @@ impl<V: TryFrom<u64>> Input<V> {
         hash256_preimages: BTreeMap<[u8; 32], Vec<u8>>,
         proprietary: BTreeMap<String, Vec<u8>>,
     ) -> Result<Self, ParseError> {
-        match required_time_lock_time {
-            None | Some(LOCKTIME_THRESHOLD..) => Ok(()),
-            Some(_) => Err(ParseError::InvalidRequiredTimeLocktime),
-        }?;
-
-        match required_height_lock_time {
-            None | Some(1..LOCKTIME_THRESHOLD) => Ok(()),
-            Some(_) => Err(ParseError::InvalidRequiredHeightLocktime),
-        }?;
+        check_lock_times(required_time_lock_time, required_height_lock_time)?;
 
         let script_sig = script_sig
             .map(|s| parse_script_sig(s).ok_or(ParseError::InvalidScriptSig))
@@ -178,11 +300,36 @@ pub enum ParseError {
     InvalidScriptSig,
     /// A `partial_signatures` entry exceeded the maximum script element size.
     InvalidPartialSignature,
+    /// The PQ coin's format is not supported by PCZT v3.
+    InvalidPqFormat,
+    /// The PQ coin's scheme is not supported by PCZT v3.
+    InvalidPqScheme,
     /// An invalid `sighash_type` was provided.
     InvalidSighashType,
     /// An invalid `value` was provided.
     InvalidValue,
 }
+
+impl core::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidRedeemScript => "invalid `redeem_script`",
+            Self::InvalidRequiredHeightLocktime => "invalid `required_height_lock_time`",
+            Self::InvalidRequiredTimeLocktime => "invalid `required_time_lock_time`",
+            Self::InvalidScriptPubkey => "invalid `script_pubkey`",
+            Self::InvalidScriptSig => "invalid `script_sig`",
+            Self::InvalidPartialSignature => {
+                "partial signature exceeds the maximum script element size"
+            }
+            Self::InvalidPqFormat => "invalid PQ format",
+            Self::InvalidPqScheme => "invalid PQ scheme",
+            Self::InvalidSighashType => "invalid `sighash_type`",
+            Self::InvalidValue => "invalid `value`",
+        })
+    }
+}
+
+impl core::error::Error for ParseError {}
 
 #[cfg(test)]
 mod tests {
@@ -194,7 +341,7 @@ mod tests {
     use crate::address::TransparentAddress;
     use crate::sighash::SIGHASH_ALL;
 
-    use super::{Input, LOCKTIME_THRESHOLD, ParseError};
+    use super::{Input, LOCKTIME_THRESHOLD, ParseError, PqInput, PqOutput};
 
     /// Parses a minimal P2PKH input carrying the given required lock times.
     fn parse_with_lock_times(
@@ -276,5 +423,67 @@ mod tests {
             ),
             Err(ParseError::InvalidPartialSignature)
         ));
+    }
+
+    #[test]
+    fn pq_coin_parse_rejects_unsupported_format_scheme_value_and_lock_time() {
+        struct BoundedValue;
+        impl TryFrom<u64> for BoundedValue {
+            type Error = ();
+            fn try_from(value: u64) -> Result<Self, Self::Error> {
+                (value <= 10).then_some(Self).ok_or(())
+            }
+        }
+        let input = |format, scheme, value, required_height_lock_time| {
+            PqInput::<BoundedValue>::parse(
+                [1; 32],
+                0,
+                None,
+                None,
+                required_height_lock_time,
+                None,
+                value,
+                format,
+                scheme,
+                [2; 32],
+                None,
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            )
+        };
+        assert!(input(0, 1, 1, None).is_ok());
+        assert!(matches!(
+            input(1, 1, 1, None),
+            Err(ParseError::InvalidPqFormat)
+        ));
+        assert!(matches!(
+            input(0, 2, 1, None),
+            Err(ParseError::InvalidPqScheme)
+        ));
+        assert!(matches!(
+            input(0, 1, 1, Some(0)),
+            Err(ParseError::InvalidRequiredHeightLocktime)
+        ));
+        assert!(matches!(
+            input(0, 1, 11, None),
+            Err(ParseError::InvalidValue)
+        ));
+
+        let output = |format, scheme| {
+            PqOutput::<u64>::parse(
+                1,
+                format,
+                scheme,
+                [3; 32],
+                None,
+                BTreeMap::new(),
+                None,
+                BTreeMap::new(),
+            )
+        };
+        assert!(output(0, 1).is_ok());
+        assert!(matches!(output(1, 1), Err(ParseError::InvalidPqFormat)));
+        assert!(matches!(output(0, 0), Err(ParseError::InvalidPqScheme)));
     }
 }

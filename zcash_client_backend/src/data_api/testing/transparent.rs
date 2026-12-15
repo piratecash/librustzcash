@@ -1,22 +1,29 @@
 use std::{
     collections::{BTreeMap, HashSet},
     convert::Infallible,
+    num::NonZeroU32,
 };
 
 use assert_matches::assert_matches;
 
 use nonempty::NonEmpty;
+use proptest::prelude::*;
 use sapling::zip32::ExtendedSpendingKey;
 use subtle::ConditionallySelectable;
 use transparent::{
     address::{Script, TransparentAddress},
     bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut},
 };
+use zcash_address::unified::{PqP2shReceiver, PqScheme};
 use zcash_keys::{
     address::{Address, TransparentReceiver},
     keys::{
+        ReceiverRequirement::{Allow, Require},
         UnifiedAddressRequest,
-        transparent::{NonHardenedChildIndex, TransparentKeyScope, gap_limits::GapLimits},
+        transparent::{
+            IncomingViewingKey as _, NonHardenedChildIndex, TransparentKeyScope,
+            gap_limits::GapLimits, window::SETTLEMENT_DEPTH,
+        },
     },
 };
 use zcash_primitives::{
@@ -29,7 +36,7 @@ use zcash_protocol::{
         NetworkUpgrade, Parameters,
     },
     local_consensus::LocalNetwork,
-    value::Zatoshis,
+    value::{COIN, Zatoshis},
 };
 use zip321::{Payment, TransactionRequest};
 
@@ -47,7 +54,7 @@ use {
     secrecy::Secret,
     std::collections::HashMap,
     zcash_primitives::transaction::fees::transparent::{
-        InputSize, InputView as _, p2sh_input_serialized_len,
+        InputSize, InputView as _, p2sh_input_serialized_len, sighash_info_size,
     },
     zcash_script::{descriptor::sh, pattern::check_multisig, script},
 };
@@ -56,7 +63,8 @@ use super::TestAccount;
 use crate::{
     data_api::{
         Account as _, AccountBalance, Balance, BlockMetadata, CoinbaseFilter, InputSource as _,
-        MaxSpendMode, ScannedBlock, TargetValue, WalletRead, WalletTest as _, WalletWrite,
+        MaxSpendMode, ScannedBlock, TargetValue, TransactionExpiry, WalletRead, WalletTest as _,
+        WalletWrite,
         chain::ChainState,
         testing::{
             AddressType, DataStoreFactory, ShieldedPool, TestBuilder, TestCache, TestState,
@@ -79,6 +87,49 @@ use crate::{
 };
 
 pub use super::pool::locking::transparent_note_locking;
+
+/// Returns a strategy for a [`TransactionExpiry`], built from [`super::arb_expiry_height_field`].
+///
+/// Preconditions: None.
+///
+/// Inputs: None.
+///
+/// Outputs: the strategy, which generates [`TransactionExpiry::NEVER`] with non-negligible
+/// weight.
+///
+/// Side effects: None.
+pub fn arb_transaction_expiry() -> impl Strategy<Value = TransactionExpiry> {
+    super::arb_expiry_height_field().prop_map(TransactionExpiry::from_expiry_height)
+}
+
+/// Mines and scans empty blocks until a payment mined at `paid_at` has [`SETTLEMENT_DEPTH`]
+/// confirmations.
+///
+/// Preconditions: the block cache holds at least one block, and the wallet has scanned every
+/// block of the block cache.
+///
+/// Inputs: the test state, and the height at which the payment is mined.
+///
+/// Outputs: None.
+///
+/// Side effects: mines and scans empty blocks up to height `paid_at + SETTLEMENT_DEPTH - 1`, if
+/// the block cache ends below that height.
+pub fn settle_payment_at<DSF>(
+    st: &mut TestState<impl TestCache, <DSF as DataStoreFactory>::DataStore, LocalNetwork>,
+    paid_at: BlockHeight,
+) where
+    DSF: DataStoreFactory,
+{
+    let tip = st.latest_cached_block().map_or(paid_at, |b| b.height());
+    let settled_tip = paid_at + (SETTLEMENT_DEPTH - 1);
+    if tip < settled_tip {
+        let blocks = usize::try_from(u32::from(settled_tip) - u32::from(tip)).unwrap();
+        for _ in 0..blocks {
+            st.generate_empty_block();
+        }
+        st.scan_cached_blocks(tip + 1, blocks);
+    }
+}
 
 /// Checks whether the transparent balance of the given test `account` is as `expected`
 /// considering the `confirmations_policy`.
@@ -112,7 +163,7 @@ fn check_balance<DSF>(
         st.wallet()
             .get_transparent_balances(account.id(), target_height, confirmations_policy)
             .unwrap()
-            .get(taddr)
+            .get(&(*taddr).into())
             .cloned()
             .map_or(Zatoshis::ZERO, |(_, b)| b.spendable_value()),
         expected.total(),
@@ -120,7 +171,7 @@ fn check_balance<DSF>(
     assert_eq!(
         st.wallet()
             .get_spendable_transparent_outputs(
-                taddr,
+                &(*taddr).into(),
                 target_height,
                 confirmations_policy,
                 CoinbaseFilter::AllTransparentOutputs,
@@ -191,7 +242,7 @@ where
     // Confirm that we see the output unspent as of `height_1`.
     assert_matches!(
         st.wallet().get_spendable_transparent_outputs(
-            taddr,
+            &(*taddr).into(),
             target_height,
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
@@ -227,7 +278,7 @@ where
     assert_matches!(
         st.wallet()
             .get_spendable_transparent_outputs(
-                taddr,
+                &(*taddr).into(),
                 target_height,
                 ConfirmationsPolicy::MIN,
                 CoinbaseFilter::AllTransparentOutputs,
@@ -248,7 +299,7 @@ where
     // If we include `height_2` then the output is returned.
     assert_matches!(
         st.wallet()
-            .get_spendable_transparent_outputs(taddr, TargetHeight::from(height_2 + 1), ConfirmationsPolicy::MIN, CoinbaseFilter::AllTransparentOutputs, LockFilter::Policy(&LockedInputPolicy::Exclude))
+            .get_spendable_transparent_outputs(&(*taddr).into(), TargetHeight::from(height_2 + 1), ConfirmationsPolicy::MIN, CoinbaseFilter::AllTransparentOutputs, LockFilter::Policy(&LockedInputPolicy::Exclude))
             .as_deref(),
         Ok([ret]) if (ret.outpoint(), ret.txout(), ret.mined_height()) == (utxo.outpoint(), utxo.txout(), Some(height_2))
     );
@@ -259,7 +310,7 @@ where
             TargetHeight::from(height_2 + 1),
             ConfirmationsPolicy::MIN
         ),
-        Ok(h) if h.get(taddr).map(|(_, b)| b.spendable_value()) == Some(value)
+        Ok(h) if h.get(&(*taddr).into()).map(|(_, b)| b.spendable_value()) == Some(value)
     );
 }
 
@@ -274,18 +325,16 @@ where
     const NU7_ACTIVATION_OFFSET: u32 = 10;
 
     let sapling_activation = TestBuilder::<(), ()>::DEFAULT_NETWORK
-        .sapling
+        .activation_height(NetworkUpgrade::Sapling)
         .expect("the default test network activates Sapling");
     let nu7_activation = sapling_activation + NU7_ACTIVATION_OFFSET;
     let mut st = TestBuilder::new()
-        .with_network(LocalNetwork {
-            nu6: Some(sapling_activation),
-            nu6_1: Some(sapling_activation),
-            nu6_2: Some(sapling_activation),
-            nu6_3: Some(sapling_activation),
-            nu7: Some(nu7_activation),
-            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-        })
+        .with_network(
+            TestBuilder::<(), ()>::DEFAULT_NETWORK
+                .activating_through(NetworkUpgrade::Nu6_3, sapling_activation)
+                .and_then(|network| network.activating_through(NetworkUpgrade::Nu7, nu7_activation))
+                .expect("the activation heights are in activation order"),
+        )
         .with_data_store_factory(dsf)
         .with_account_from_sapling_activation(BlockHash([0; 32]))
         .build();
@@ -639,10 +688,15 @@ where
     };
 
     // The batched query over all three addresses returns one output per address.
+    let receivers = taddrs
+        .iter()
+        .copied()
+        .map(TransparentReceiver::from)
+        .collect::<Vec<_>>();
     let all = st
         .wallet()
         .get_spendable_transparent_outputs_for_addresses(
-            &taddrs,
+            &receivers,
             target_height,
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
@@ -657,11 +711,11 @@ where
 
     // It is equivalent to the union of per-address queries.
     let mut per_address = Vec::new();
-    for taddr in &taddrs {
+    for receiver in &receivers {
         per_address.extend(
             st.wallet()
                 .get_spendable_transparent_outputs(
-                    taddr,
+                    receiver,
                     target_height,
                     ConfirmationsPolicy::MIN,
                     CoinbaseFilter::AllTransparentOutputs,
@@ -676,10 +730,11 @@ where
     );
 
     // A subset request returns only the requested address's output.
+    let subset_receivers = &receivers[..1];
     let subset = st
         .wallet()
         .get_spendable_transparent_outputs_for_addresses(
-            &taddrs[..1],
+            subset_receivers,
             target_height,
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
@@ -1268,7 +1323,7 @@ pub fn transparent_dust_threshold_follows_marginal_fee_at_target_height<DSF>(
                 .wallet()
                 .get_transparent_balances(account.id(), target_height, policy)
                 .unwrap()
-                .get(taddr)
+                .get(&(*taddr).into())
                 .cloned()
                 .map(|(_, balance)| balance);
             assert_eq!(
@@ -1282,7 +1337,7 @@ pub fn transparent_dust_threshold_follows_marginal_fee_at_target_height<DSF>(
             assert_eq!(
                 st.wallet()
                     .get_spendable_transparent_outputs(
-                        taddr,
+                        &(*taddr).into(),
                         target_height,
                         policy,
                         CoinbaseFilter::AllTransparentOutputs,
@@ -1299,6 +1354,10 @@ pub fn transparent_dust_threshold_follows_marginal_fee_at_target_height<DSF>(
                     .select_spendable_transparent_outputs(
                         account.id(),
                         target_height,
+                        TxVersion::suggested_for_height(
+                            st.network(),
+                            BlockHeight::from(target_height)
+                        ),
                         policy,
                         CoinbaseFilter::AllTransparentOutputs,
                         None,
@@ -1347,7 +1406,7 @@ where
         .unwrap();
     assert_eq!(
         u32::try_from(external_taddrs.len()).unwrap(),
-        gap_limits.external()
+        gap_limits.external().get()
     );
     let internal_taddrs = st
         .wallet()
@@ -1355,7 +1414,7 @@ where
         .unwrap();
     assert_eq!(
         u32::try_from(internal_taddrs.len()).unwrap(),
-        gap_limits.external() + gap_limits.internal()
+        gap_limits.external().get() + gap_limits.internal().get()
     );
     let ephemeral_taddrs = st
         .wallet()
@@ -1363,7 +1422,7 @@ where
         .unwrap();
     assert_eq!(
         u32::try_from(ephemeral_taddrs.len()).unwrap(),
-        gap_limits.ephemeral()
+        gap_limits.ephemeral().get()
     );
 
     // Add some funds to the wallet
@@ -1383,7 +1442,7 @@ where
         .unwrap();
     assert_eq!(
         u32::try_from(external_taddrs.len()).unwrap(),
-        gap_limits.external()
+        gap_limits.external().get()
             + (u32::try_from(ufvk.sapling().unwrap().default_address().0).unwrap() + 1)
     );
 
@@ -1417,7 +1476,7 @@ where
         .unwrap();
     assert_eq!(
         u32::try_from(external_taddrs.len()).unwrap(),
-        gap_limits.external()
+        gap_limits.external().get()
             + (u32::try_from(ufvk.sapling().unwrap().default_address().0).unwrap() + 1)
     );
 
@@ -1435,13 +1494,161 @@ where
         .unwrap();
     assert_eq!(
         u32::try_from(external_taddrs.len()).unwrap(),
-        gap_limits.external() + 5
+        gap_limits.external().get() + 5
     );
 
     // The utxo query height should be equal to the minimum mined height among transactions
     // sent to any of the set of {addresses in the gap limit range | address prior to the gap}.
     let query_height = st.wallet().utxo_query_height(account_uuid).unwrap();
     assert_eq!(query_height, h0);
+}
+
+/// The value with which [`pay_external_index_zero_and_fill_issue_window`] funds the test
+/// account on regtest: enough for the payment and its fee.
+const FILL_ISSUE_WINDOW_FUNDING: Zatoshis = Zatoshis::const_from_u64(COIN / 100);
+
+/// The value that [`pay_external_index_zero_and_fill_issue_window`] pays to external index 0.
+const FILL_ISSUE_WINDOW_PAYMENT: Zatoshis = Zatoshis::const_from_u64(COIN / 5_000);
+
+/// Funds the test account, pays its external transparent address at index 0 in a new block,
+/// and issues every other index of the external issue window while that payment is unsettled.
+///
+/// The funding output goes to the internal Sapling receiver of the account, so the payment to
+/// index 0 is the only use of an external index.
+///
+/// Preconditions: `st` holds a test account whose UFVK has Sapling and P2PKH items, whose
+/// default Sapling address has a diversifier index below the external gap limit, and whose
+/// wallet uses `gap_limits`.
+///
+/// Inputs:
+/// - `st`, `gap_limits`: the test state and its gap limits.
+/// - `is_reached_gap_limit`: returns `true` if and only if the error is the backend's "reached
+///   gap limit" error for the external scope with the given first index past the window.
+///
+/// Outputs: the height of the block that holds the payment.
+///
+/// Side effects: mines and scans two blocks; issues each external address in `[1, W)` except
+/// the one at the index of the default address, which account creation issued, where `W` is
+/// the external gap limit. Panics if the wallet issues an index other than the next one that
+/// it has not issued, or if a further request does not fail with the "reached gap limit" error
+/// at index `W`.
+pub fn pay_external_index_zero_and_fill_issue_window<DSF>(
+    st: &mut TestState<impl TestCache, <DSF as DataStoreFactory>::DataStore, LocalNetwork>,
+    gap_limits: &GapLimits,
+    is_reached_gap_limit: impl Fn(&<DSF as DataStoreFactory>::DsError, u32) -> bool,
+) -> BlockHeight
+where
+    DSF: DataStoreFactory,
+{
+    let test_account = st.test_account().cloned().unwrap();
+    let account_uuid = test_account.account().id();
+    let ufvk = test_account.account().ufvk().unwrap().clone();
+    let p2pkh_request = UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require);
+
+    let (h0, _, _) = st.generate_next_block(
+        &ufvk.sapling().unwrap(),
+        AddressType::Internal,
+        FILL_ISSUE_WINDOW_FUNDING,
+    );
+    st.scan_cached_blocks(h0, 1);
+    let index_0 = ufvk
+        .p2pkh()
+        .unwrap()
+        .derive_external_ivk()
+        .unwrap()
+        .derive_address(NonHardenedChildIndex::ZERO)
+        .unwrap();
+    let txids = st
+        .create_standard_transaction(
+            &test_account,
+            Address::from(index_0).to_zcash_address(st.network()),
+            FILL_ISSUE_WINDOW_PAYMENT,
+        )
+        .unwrap();
+    let (h1, _) = st.generate_next_block_including(txids.head);
+    st.scan_cached_blocks(h1, 1);
+    let tx = st.wallet().get_transaction(txids.head).unwrap().unwrap();
+    decrypt_and_store_transaction(&st.network().clone(), st.wallet_mut(), &tx, Some(h1)).unwrap();
+
+    // The payment is mined but unsettled, so the issue window still starts at index 0. The
+    // payment issued index 0 and account creation issued the index of the default address, so
+    // the wallet issues the other indices below `W` and then reports that the window is full.
+    let default_index = u32::try_from(ufvk.sapling().unwrap().default_address().0).unwrap();
+    assert!(default_index < gap_limits.external().get());
+    for expected in (1..gap_limits.external().get()).filter(|i| *i != default_index) {
+        let (_, j) = st
+            .wallet_mut()
+            .get_next_available_address(account_uuid, p2pkh_request)
+            .unwrap()
+            .unwrap();
+        assert_eq!(u32::try_from(j).unwrap(), expected);
+    }
+    assert_matches!(
+        st.wallet_mut()
+            .get_next_available_address(account_uuid, p2pkh_request),
+        Err(e) if is_reached_gap_limit(&e, gap_limits.external().get())
+    );
+    h1
+}
+
+/// Tests that an external address beyond the issue window is issued only after a payment to an
+/// earlier address has [`SETTLEMENT_DEPTH`] confirmations, even though the wallet watches it as
+/// soon as the payment is mined.
+///
+/// The `is_reached_gap_limit` predicate is that of
+/// [`pay_external_index_zero_and_fill_issue_window`].
+pub fn issue_window_follows_settled_payments<DSF>(
+    ds_factory: DSF,
+    cache: impl TestCache,
+    is_reached_gap_limit: impl Fn(&<DSF as DataStoreFactory>::DsError, u32) -> bool,
+) where
+    DSF: DataStoreFactory,
+{
+    let gap_limits = GapLimits::default();
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(ds_factory)
+        .with_block_cache(cache)
+        .with_gap_limits(gap_limits)
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+    let account_uuid = st.test_account().cloned().unwrap().account().id();
+    let h1 = pay_external_index_zero_and_fill_issue_window::<DSF>(
+        &mut st,
+        &gap_limits,
+        &is_reached_gap_limit,
+    );
+    let p2pkh_request = UnifiedAddressRequest::unsafe_custom(Allow, Allow, Require);
+
+    // One block short of SETTLEMENT_DEPTH confirmations, the payment is unsettled and the
+    // window is still full.
+    let unsettled_blocks = SETTLEMENT_DEPTH - 2;
+    for _ in 0..unsettled_blocks {
+        st.generate_empty_block();
+    }
+    st.scan_cached_blocks(h1 + 1, usize::try_from(unsettled_blocks).unwrap());
+    assert_eq!(
+        st.latest_cached_block().map(|b| b.height()),
+        Some(h1 + unsettled_blocks)
+    );
+    assert_matches!(
+        st.wallet_mut()
+            .get_next_available_address(account_uuid, p2pkh_request),
+        Err(e) if is_reached_gap_limit(&e, gap_limits.external().get())
+    );
+
+    // With one more block, the payment has SETTLEMENT_DEPTH confirmations, and the window
+    // starts after index 0.
+    settle_payment_at::<DSF>(&mut st, h1);
+    assert_eq!(
+        st.latest_cached_block().map(|b| b.height()),
+        Some(h1 + (SETTLEMENT_DEPTH - 1))
+    );
+    let (_, j) = st
+        .wallet_mut()
+        .get_next_available_address(account_uuid, p2pkh_request)
+        .unwrap()
+        .unwrap();
+    assert_eq!(u32::try_from(j).unwrap(), gap_limits.external().get());
 }
 
 /// Builds a test 1-of-1 multisig redeem script from a single keypair.
@@ -1499,7 +1706,9 @@ where
         .get_transparent_receivers(account_id, false, true)
         .unwrap();
     for addr in [p2pkh_addr, p2sh_addr] {
-        let metadata = receivers.get(&addr).expect("address should be present");
+        let metadata = receivers
+            .get(&addr.into())
+            .expect("address should be present");
         assert!(matches!(
             metadata.source(),
             TransparentAddressSource::StandaloneAddress
@@ -1645,14 +1854,17 @@ where
         .wallet()
         .get_transparent_balances(account_id, target_height, ConfirmationsPolicy::MIN)
         .unwrap();
-    assert_eq!(balances.get(&taddr).map(|(_, b)| b.total()), Some(value),);
+    assert_eq!(
+        balances.get(&taddr.into()).map(|(_, b)| b.total()),
+        Some(value),
+    );
 
     // The output must not be offered for spending: the wallet holds no key material with
     // which a spend could be constructed.
     let utxos = st
         .wallet()
         .get_spendable_transparent_outputs(
-            &taddr,
+            &taddr.into(),
             target_height,
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
@@ -1717,7 +1929,7 @@ where
     assert_eq!(receivers_before.len(), receivers_after.len());
 
     let p2pkh_metadata = receivers_after
-        .get(&p2pkh_addr)
+        .get(&p2pkh_addr.into())
         .expect("address should be present");
     assert!(matches!(
         p2pkh_metadata.source(),
@@ -1725,7 +1937,7 @@ where
     ));
 
     let p2sh_metadata = receivers_after
-        .get(&p2sh_addr)
+        .get(&p2sh_addr.into())
         .expect("address should be present");
     assert!(matches!(
         p2sh_metadata.source(),
@@ -1801,7 +2013,7 @@ where
 
     let taddr = TransparentAddress::from_pubkey(&pubkey);
     let metadata = receivers_after
-        .get(&taddr)
+        .get(&taddr.into())
         .expect("address should be present");
     assert!(matches!(
         metadata.source(),
@@ -1910,7 +2122,9 @@ where
         .get_transparent_balances(account_id, target_height, ConfirmationsPolicy::MIN)
         .unwrap();
     assert_eq!(
-        balances.get(&taddr).map(|(_, b)| b.spendable_value()),
+        balances
+            .get(&taddr.into())
+            .map(|(_, b)| b.spendable_value()),
         Some(value),
     );
 
@@ -1918,7 +2132,7 @@ where
     let utxos = st
         .wallet()
         .get_spendable_transparent_outputs(
-            &taddr,
+            &taddr.into(),
             target_height,
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
@@ -2085,7 +2299,7 @@ where
         TransparentAddress::from_script_pubkey(&script_pubkey).expect("valid P2SH address");
 
     let metadata = receivers
-        .get(&expected_addr)
+        .get(&expected_addr.into())
         .expect("address should be present");
     assert!(matches!(
         metadata.source(),
@@ -2139,7 +2353,7 @@ where
     let expected_addr =
         TransparentAddress::from_script_pubkey(&script_pubkey).expect("valid P2SH address");
     let metadata = receivers_after
-        .get(&expected_addr)
+        .get(&expected_addr.into())
         .expect("address should be present");
     assert!(matches!(
         metadata.source(),
@@ -2246,7 +2460,9 @@ where
         .get_transparent_balances(account_id, target_height, ConfirmationsPolicy::MIN)
         .unwrap();
     assert_eq!(
-        balances.get(&taddr).map(|(_, b)| b.spendable_value()),
+        balances
+            .get(&taddr.into())
+            .map(|(_, b)| b.spendable_value()),
         Some(value),
     );
 
@@ -2254,7 +2470,7 @@ where
     let utxos = st
         .wallet()
         .get_spendable_transparent_outputs(
-            &taddr,
+            &taddr.into(),
             target_height,
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
@@ -2265,11 +2481,14 @@ where
     assert_eq!(utxos[0].value(), value);
 
     // Account-wide transparent input selection reports the size of an input spending it.
+    let tx_version =
+        TxVersion::suggested_for_height(st.network(), BlockHeight::from(target_height));
     let selected = st
         .wallet()
         .select_spendable_transparent_outputs(
             account_id,
             target_height,
+            tx_version,
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
             None,
@@ -2279,10 +2498,11 @@ where
             LockFilter::Policy(&LockedInputPolicy::Exclude),
         )
         .unwrap();
-    let expected_size = p2sh_input_serialized_len(&redeem_script.weaken()).unwrap();
+    let expected_size =
+        p2sh_input_serialized_len(&redeem_script.weaken()).unwrap() + sighash_info_size(tx_version);
     assert_matches!(
         &selected[..],
-        [utxo] if utxo.serialized_size() == InputSize::Known(expected_size)
+        [utxo] if utxo.serialized_size(tx_version) == InputSize::Legacy(expected_size)
     );
 }
 
@@ -2433,7 +2653,7 @@ where
                        addr: &TransparentAddress|
      -> Exposure {
         st.wallet()
-            .get_transparent_address_metadata(account_id, addr)
+            .get_transparent_address_metadata(account_id, &(*addr).into())
             .unwrap()
             .unwrap()
             .exposure()
@@ -2444,7 +2664,7 @@ where
     let initial = exposure_of(&st, &taddr);
     let very_high = BlockHeight::from(u32::MAX);
     st.wallet_mut()
-        .mark_transparent_addresses_exposed(&[(taddr, very_high)])
+        .mark_transparent_addresses_exposed(&[(taddr.into(), very_high)])
         .unwrap();
     match initial {
         Exposure::Exposed { at_height, .. } => assert_matches!(
@@ -2459,7 +2679,7 @@ where
 
     // Calling with a lower height lowers the recorded exposure.
     st.wallet_mut()
-        .mark_transparent_addresses_exposed(&[(taddr, BlockHeight::from(0))])
+        .mark_transparent_addresses_exposed(&[(taddr.into(), BlockHeight::from(0))])
         .unwrap();
     assert_matches!(
         exposure_of(&st, &taddr),
@@ -2468,7 +2688,7 @@ where
 
     // Calling with a higher height does not raise the recorded exposure.
     st.wallet_mut()
-        .mark_transparent_addresses_exposed(&[(taddr, BlockHeight::from(100))])
+        .mark_transparent_addresses_exposed(&[(taddr.into(), BlockHeight::from(100))])
         .unwrap();
     assert_matches!(
         exposure_of(&st, &taddr),
@@ -2479,7 +2699,7 @@ where
     let unknown = TransparentAddress::PublicKeyHash([0u8; 20]);
     assert!(
         st.wallet_mut()
-            .mark_transparent_addresses_exposed(&[(unknown, BlockHeight::from(1))])
+            .mark_transparent_addresses_exposed(&[(unknown.into(), BlockHeight::from(1))])
             .is_err()
     );
 
@@ -2496,10 +2716,8 @@ pub fn mark_transparent_addresses_exposed_bulk<DSF>(dsf: DSF)
 where
     DSF: DataStoreFactory,
 {
-    let gap_limits = GapLimits::new(5, 2, 2);
     let mut st = TestBuilder::new()
         .with_data_store_factory(dsf)
-        .with_gap_limits(gap_limits)
         .with_account_from_sapling_activation(BlockHash([0; 32]))
         .build();
 
@@ -2512,7 +2730,11 @@ where
         .into_iter()
         .filter_map(|(addr, meta)| {
             let exposure = meta.exposure();
-            meta.address_index().map(|i| (i.index(), addr, exposure))
+            meta.address_index().and_then(|i| {
+                addr.legacy()
+                    .copied()
+                    .map(|addr| (i.index(), addr, exposure))
+            })
         })
         .collect::<Vec<_>>();
     receivers.sort_by_key(|(i, _, _)| *i);
@@ -2536,14 +2758,14 @@ where
     let height_a = BlockHeight::from(10);
     let height_b = BlockHeight::from(20);
     st.wallet_mut()
-        .mark_transparent_addresses_exposed(&[(addr_a, height_a), (addr_b, height_b)])
+        .mark_transparent_addresses_exposed(&[(addr_a.into(), height_a), (addr_b.into(), height_b)])
         .unwrap();
 
     let exposure_of = |st: &TestState<_, <DSF as DataStoreFactory>::DataStore, LocalNetwork>,
                        addr: &TransparentAddress|
      -> Exposure {
         st.wallet()
-            .get_transparent_address_metadata(account_id, addr)
+            .get_transparent_address_metadata(account_id, &(*addr).into())
             .unwrap()
             .unwrap()
             .exposure()
@@ -2570,8 +2792,8 @@ where
     assert!(
         st.wallet_mut()
             .mark_transparent_addresses_exposed(&[
-                (addr_c, BlockHeight::from(5)),
-                (unknown, BlockHeight::from(5)),
+                (addr_c.into(), BlockHeight::from(5)),
+                (unknown.into(), BlockHeight::from(5)),
             ])
             .is_err()
     );
@@ -2596,7 +2818,7 @@ where
     let unknown = TransparentAddress::PublicKeyHash([0u8; 20]);
     assert!(
         st.wallet_mut()
-            .mark_transparent_addresses_exposed(&[(unknown, BlockHeight::from(1))])
+            .mark_transparent_addresses_exposed(&[(unknown.into(), BlockHeight::from(1))])
             .is_err()
     );
 }
@@ -2704,7 +2926,7 @@ where
     assert_matches!(
         st.wallet()
             .get_spendable_transparent_outputs(
-                &taddr,
+                &taddr.into(),
                 target_height,
                 ConfirmationsPolicy::MIN,
                 CoinbaseFilter::AllTransparentOutputs,
@@ -2716,7 +2938,7 @@ where
     assert_matches!(
         st.wallet()
             .get_transparent_balances(account_id, target_height, ConfirmationsPolicy::MIN),
-        Ok(balances) if balances.get(&taddr).map(|(_, b)| b.total()) == Some(Zatoshis::ZERO)
+        Ok(balances) if balances.get(&taddr.into()).map(|(_, b)| b.total()) == Some(Zatoshis::ZERO)
             || balances.is_empty()
     );
 
@@ -2884,7 +3106,7 @@ where
         Some(&prior_block_metadata),
         |addr| {
             wallet
-                .get_transparent_address_metadata(account_id, addr)
+                .get_transparent_address_metadata(account_id, &(*addr).into())
                 .map(|meta| meta.map(|m| (account_id, m.source().scope())))
         },
     )
@@ -2954,7 +3176,7 @@ where
     );
     assert_matches!(
         st.wallet().get_spendable_transparent_outputs(
-            &taddr,
+            &taddr.into(),
             target_height,
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
@@ -2968,7 +3190,7 @@ where
             target_height,
             ConfirmationsPolicy::MIN,
         ),
-        Ok(balances) if balances.get(&taddr).map(|(_, b)| b.spendable_value()) == Some(value)
+        Ok(balances) if balances.get(&taddr.into()).map(|(_, b)| b.spendable_value()) == Some(value)
     );
 }
 
@@ -3472,6 +3694,10 @@ where
         .select_spendable_transparent_outputs(
             account.id(),
             TargetHeight::from(height + 1),
+            TxVersion::suggested_for_height(
+                st.network(),
+                BlockHeight::from(TargetHeight::from(height + 1)),
+            ),
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::NonCoinbaseOnly,
             None,
@@ -3655,7 +3881,10 @@ where
         .unwrap();
     let mut taddrs_by_index = external_taddrs
         .into_iter()
-        .filter_map(|(addr, meta)| meta.address_index().map(|i| (i, addr)))
+        .filter_map(|(addr, meta)| {
+            meta.address_index()
+                .and_then(|i| addr.legacy().copied().map(|addr| (i, addr)))
+        })
         .collect::<BTreeMap<_, _>>()
         .into_values();
     let addr_named = taddrs_by_index.next().expect("at least one external taddr");
@@ -3703,7 +3932,7 @@ where
             account.id(),
             &input_selector,
             &change_strategy,
-            request,
+            request.clone(),
             ConfirmationsPolicy::MIN,
             &SpendPolicy::default()
                 .with_transparent(TransparentSpendPolicy::from_one_address(addr_named)),
@@ -3724,6 +3953,42 @@ where
         !selected.contains(&&other_outpoint),
         "an unnamed address's UTXO must not be selected",
     );
+
+    let pq = PqP2shReceiver::from_parts(PqScheme::BONSAI, [3; 32]);
+    let pq_receiver = TransparentReceiver::from(pq);
+    let pq_only = TransparentSpendPolicy::from_receivers(NonEmpty::singleton(pq_receiver));
+    let result = st.propose_transfer_with_policy(
+        account.id(),
+        &input_selector,
+        &change_strategy,
+        request.clone(),
+        ConfirmationsPolicy::MIN,
+        &SpendPolicy::shielded_pools([]).with_transparent(pq_only),
+    );
+    assert_matches!(
+        result,
+        Err(crate::data_api::error::Error::InsufficientFunds { available, .. })
+            if available == Zatoshis::ZERO
+    );
+
+    let named_receiver = TransparentReceiver::from(addr_named);
+    let mixed = TransparentSpendPolicy::from_receivers(NonEmpty {
+        head: pq_receiver,
+        tail: vec![named_receiver],
+    });
+    let mixed_proposal = st
+        .propose_transfer_with_policy(
+            account.id(),
+            &input_selector,
+            &change_strategy,
+            request,
+            ConfirmationsPolicy::MIN,
+            &SpendPolicy::shielded_pools([]).with_transparent(mixed),
+        )
+        .expect("the mixed restriction permits the named legacy address");
+    let selected = mixed_proposal.steps().head.transparent_inputs();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].outpoint(), &named_outpoint);
 }
 
 /// Verifies that the value-bounded `select_spendable_transparent_outputs` gather returns
@@ -3797,6 +4062,7 @@ where
         .select_spendable_transparent_outputs(
             account.id(),
             target_height,
+            TxVersion::suggested_for_height(st.network(), BlockHeight::from(target_height)),
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
             None,
@@ -3846,6 +4112,7 @@ where
         .select_spendable_transparent_outputs(
             account.id(),
             target_height,
+            TxVersion::suggested_for_height(st.network(), BlockHeight::from(target_height)),
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
             None,
@@ -3872,6 +4139,9 @@ where
 /// error equals the provided expected index. It must not match any other error. (A
 /// predicate is used because this test cannot name the backend's concrete error type
 /// without inverting the crate dependency.)
+///
+/// `first_batch` is the number of addresses of the first reservation, in `1..W` where `W` is the
+/// default internal gap limit; the second reservation takes the remaining `W - first_batch`.
 pub fn reserve_next_n_internal_addresses_gap_limit<DSF>(
     dsf: DSF,
     cache: impl TestCache,
@@ -3880,6 +4150,7 @@ pub fn reserve_next_n_internal_addresses_gap_limit<DSF>(
         DSF::AccountId,
         u32,
     ) -> bool,
+    first_batch: usize,
 ) where
     DSF: DataStoreFactory,
 {
@@ -3902,11 +4173,14 @@ pub fn reserve_next_n_internal_addresses_gap_limit<DSF>(
 
     // Reserving internal addresses yields distinct, sequentially-indexed addresses derived
     // under the internal (change) key scope.
+    let internal = GapLimits::default().internal().get();
+    let window_len = usize::try_from(internal).unwrap();
+    assert!((1..window_len).contains(&first_batch));
     let reserved = st
         .wallet_mut()
-        .reserve_next_n_internal_addresses(account_id, 3)
+        .reserve_next_n_internal_addresses(account_id, first_batch, TransactionExpiry::NEVER)
         .unwrap();
-    assert_eq!(reserved.len(), 3);
+    assert_eq!(reserved.len(), first_batch);
     for (i, (_, meta)) in reserved.iter().enumerate() {
         assert_eq!(meta.scope(), Some(TransparentKeyScope::INTERNAL));
         assert_eq!(
@@ -3916,15 +4190,16 @@ pub fn reserve_next_n_internal_addresses_gap_limit<DSF>(
             )),
         );
     }
-    // None of the reserved addresses have received funds, so the gap cannot advance: with
-    // the default internal-scope gap limit of 5, only two more addresses may be reserved.
-    // Reservation continues at the next sequential indices, so the returned addresses are
-    // distinct from those of the first batch.
+    // None of the reserved addresses have received funds, so the gap cannot advance: only the
+    // rest of the internal window may be reserved. Reservation continues at the next
+    // sequential indices, so the returned addresses are distinct from those of the first
+    // batch.
+    let second_batch = window_len - first_batch;
     let more = st
         .wallet_mut()
-        .reserve_next_n_internal_addresses(account_id, 2)
+        .reserve_next_n_internal_addresses(account_id, second_batch, TransactionExpiry::NEVER)
         .unwrap();
-    assert_eq!(more.len(), 2);
+    assert_eq!(more.len(), second_batch);
     for (i, (_, meta)) in more.iter().enumerate() {
         assert_eq!(meta.scope(), Some(TransparentKeyScope::INTERNAL));
         assert_eq!(
@@ -3942,19 +4217,157 @@ pub fn reserve_next_n_internal_addresses_gap_limit<DSF>(
     assert_eq!(unique_addrs.len(), reserved.len() + more.len());
 
     assert_matches!(
-        st.wallet_mut().reserve_next_n_internal_addresses(account_id, 1),
-        Err(e) if is_reached_gap_limit(&e, account_id, 5)
+        st.wallet_mut().reserve_next_n_internal_addresses(account_id, 1, TransactionExpiry::NEVER),
+        Err(e) if is_reached_gap_limit(&e, account_id, internal)
     );
 
     // Internal-scope reservations must not consume ephemeral-scope gap space.
     let ephemeral = st
         .wallet_mut()
-        .reserve_next_n_ephemeral_addresses(account_id, 1)
+        .reserve_next_n_ephemeral_addresses(account_id, 1, TransactionExpiry::NEVER)
         .unwrap();
     assert_eq!(ephemeral[0].1.scope(), Some(TransparentKeyScope::EPHEMERAL),);
     assert_eq!(
         ephemeral[0].1.address_index(),
         Some(NonHardenedChildIndex::const_from_index(0)),
+    );
+}
+
+/// Tests that a reserved internal address becomes available again exactly when the block at
+/// the expiry height of its reserving transaction gets [`SETTLEMENT_DEPTH`] confirmations, and
+/// that a reservation without an expiry height is never released.
+///
+/// `is_reached_gap_limit` must hold exactly when the error is the backend's "reached gap
+/// limit" error for [`TransparentKeyScope::INTERNAL`] at the given address index. The
+/// expiring reservation is for a transaction whose expiry height lies `expiry_delta` blocks
+/// above the chain tip.
+pub fn internal_reservation_is_released_after_expiry<DSF>(
+    dsf: DSF,
+    cache: impl TestCache,
+    is_reached_gap_limit: impl Fn(&<DSF::DataStore as WalletRead>::Error, DSF::AccountId, u32) -> bool,
+    expiry_delta: NonZeroU32,
+) where
+    DSF: DataStoreFactory,
+{
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(dsf)
+        .with_block_cache(cache)
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+    let account_id = st.test_account().cloned().unwrap().id();
+    let internal = GapLimits::default().internal().get();
+    let (h0, _) = st.generate_empty_block();
+    st.scan_cached_blocks(h0, 1);
+
+    // W - 1 reservations that never expire, then one for a transaction that expires
+    // `expiry_delta` blocks above the tip.
+    let held = st
+        .wallet_mut()
+        .reserve_next_n_internal_addresses(
+            account_id,
+            usize::try_from(internal - 1).unwrap(),
+            TransactionExpiry::NEVER,
+        )
+        .unwrap();
+    assert_eq!(u32::try_from(held.len()).unwrap(), internal - 1);
+    let expiry = h0 + expiry_delta.get();
+    let released = st
+        .wallet_mut()
+        .reserve_next_n_internal_addresses(
+            account_id,
+            1,
+            TransactionExpiry::from_expiry_height(expiry),
+        )
+        .unwrap();
+    let released_index = released[0].1.address_index().unwrap();
+    assert_matches!(
+        st.wallet_mut().reserve_next_n_internal_addresses(account_id, 1, TransactionExpiry::NEVER),
+        Err(e) if is_reached_gap_limit(&e, account_id, internal)
+    );
+
+    // The reservation is released at tip `expiry + SETTLEMENT_DEPTH - 1`, where the block at
+    // `expiry` has SETTLEMENT_DEPTH confirmations. Mine to one block short of that tip.
+    let release_tip = expiry + (SETTLEMENT_DEPTH - 1);
+    settle_payment_at::<DSF>(&mut st, expiry - 1);
+    assert_eq!(st.wallet().chain_height().unwrap(), Some(release_tip - 1));
+    assert_matches!(
+        st.wallet_mut().reserve_next_n_internal_addresses(account_id, 1, TransactionExpiry::NEVER),
+        Err(e) if is_reached_gap_limit(&e, account_id, internal)
+    );
+
+    // One more block releases exactly the expiring reservation.
+    settle_payment_at::<DSF>(&mut st, expiry);
+    assert_eq!(st.wallet().chain_height().unwrap(), Some(release_tip));
+    let again = st
+        .wallet_mut()
+        .reserve_next_n_internal_addresses(account_id, 1, TransactionExpiry::NEVER)
+        .unwrap();
+    assert_eq!(again[0].1.address_index(), Some(released_index));
+    assert_matches!(
+        st.wallet_mut().reserve_next_n_internal_addresses(account_id, 1, TransactionExpiry::NEVER),
+        Err(e) if is_reached_gap_limit(&e, account_id, internal)
+    );
+}
+
+/// Tests that a reserved ephemeral address is released once the block at the expiry height of
+/// its reserving transaction gets [`SETTLEMENT_DEPTH`] confirmations, and not before, so that
+/// the wallet then reserves the same index again. The reserving transaction expires
+/// `expiry_delta` blocks above the chain tip.
+pub fn ephemeral_reservation_is_released_after_expiry<DSF>(
+    dsf: DSF,
+    cache: impl TestCache,
+    expiry_delta: NonZeroU32,
+) where
+    DSF: DataStoreFactory,
+{
+    let mut st = TestBuilder::new()
+        .with_data_store_factory(dsf)
+        .with_block_cache(cache)
+        .with_account_from_sapling_activation(BlockHash([0; 32]))
+        .build();
+    let account_id = st.test_account().cloned().unwrap().id();
+    let (h0, _) = st.generate_empty_block();
+    st.scan_cached_blocks(h0, 1);
+
+    let expiry = h0 + expiry_delta.get();
+    let first = st
+        .wallet_mut()
+        .reserve_next_n_ephemeral_addresses(
+            account_id,
+            1,
+            TransactionExpiry::from_expiry_height(expiry),
+        )
+        .unwrap();
+    let first_index = first[0].1.address_index();
+    let release_tip = expiry + (SETTLEMENT_DEPTH - 1);
+
+    // One block short of the release, the next reservation takes the following index.
+    settle_payment_at::<DSF>(&mut st, expiry - 1);
+    assert_eq!(st.wallet().chain_height().unwrap(), Some(release_tip - 1));
+    let held = st
+        .wallet_mut()
+        .reserve_next_n_ephemeral_addresses(account_id, 1, TransactionExpiry::NEVER)
+        .unwrap();
+    assert_ne!(held[0].1.address_index(), first_index);
+
+    // At the release tip, the first index is available again.
+    settle_payment_at::<DSF>(&mut st, expiry);
+    assert_eq!(st.wallet().chain_height().unwrap(), Some(release_tip));
+    let again = st
+        .wallet_mut()
+        .reserve_next_n_ephemeral_addresses(account_id, 1, TransactionExpiry::NEVER)
+        .unwrap();
+    assert_eq!(again[0].1.address_index(), first_index);
+
+    // The wallet reports the lower of the stored exposure height and the chain tip, so the
+    // re-reserved address keeps the height of its first exposure.
+    let first_exposure = assert_matches!(
+        first[0].1.exposure(),
+        Exposure::Exposed { at_height, .. } => at_height
+    );
+    assert_matches!(
+        again[0].1.exposure(),
+        Exposure::Exposed { at_height, .. } if at_height == first_exposure
     );
 }
 
@@ -4061,7 +4474,7 @@ where
         .get_transparent_receivers(account.id(), true, false)
         .unwrap();
     let change_meta = receivers
-        .get(&change_address)
+        .get(&change_address.into())
         .expect("the change address belongs to the spending account");
     assert_eq!(change_meta.scope(), Some(TransparentKeyScope::INTERNAL));
     let cur_height = st.wallet().chain_height().unwrap().unwrap();

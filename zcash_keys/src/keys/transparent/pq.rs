@@ -1,51 +1,76 @@
-//! Post-quantum transparent keys and receivers, derived from a wallet seed as specified in
-//! [ZIP 333].
+//! Post-quantum transparent keys and receivers, derived from a wallet seed. [ZIP 333]
+//! specifies the keys of single-key addresses, and the draft Revision 1 of [ZIP 48]
+//! specifies the keys of threshold wallets. [`PqKeyTree`] names the two key trees.
 //!
-//! ZIP 333 is a draft. While its context string is provisional, no Mainnet key can be
-//! derived ([ZIP 333], "Provisional constants").
+//! The key indices, key trees, key origins, and receivers of post-quantum transparent keys
+//! are available without the `pq-transparent` feature. That feature adds the derivation of
+//! keys from a wallet seed and a signer for post-quantum transparent inputs.
+//!
+//! A key can be derived for Mainnet, Testnet, or Regtest. The path of each key holds the
+//! coin type of its network. Testnet and Regtest share a coin type, so they share keys.
 //!
 //! [ZIP 333]: https://zips.z.cash/zip-0333
+//! [ZIP 48]: https://zips.z.cash/zip-0048
 
 use alloc::vec::Vec;
 use core::fmt;
 
-use secrecy::{ExposeSecret, SecretVec, zeroize::Zeroizing};
-use transparent::{
-    builder::{PqSigner, PqSigningOutcome, PqSigningRequest},
-    bundle::pq::{
-        Commitment, Scheme,
-        bonsai::{KeyMode, PUBLIC_SEED_BYTES, PublicKey, SECRET_BYTES, SigningKey, SigningSecret},
-    },
+use transparent::bundle::pq::{
+    Commitment, Scheme,
+    bonsai::{KeyMode, PublicKey},
 };
 use zcash_address::unified::{PqP2shReceiver, PqScheme};
 use zcash_protocol::consensus::{NetworkConstants, NetworkType};
-use zip32::{
-    AccountId, ChildIndex, Scope,
-    registered::{DerivationError, PathElement, cryptovalue_from_subpath},
+use zip32::{AccountId, Scope};
+
+use super::window::BoundedIndex;
+
+#[cfg(feature = "pq-transparent")]
+use {
+    secrecy::{ExposeSecret, SecretVec, zeroize::Zeroizing},
+    transparent::{
+        builder::{PqSigner, PqSigningOutcome, PqSigningRequest},
+        bundle::pq::bonsai::{PUBLIC_SEED_BYTES, SECRET_BYTES, SigningKey, SigningSecret},
+    },
+    zip32::{
+        ChildIndex,
+        registered::{DerivationError, PathElement, cryptovalue_from_subpath},
+    },
 };
 
-/// The context string of the ZIP 333 key tree. It is provisional in ZIP 333.
+pub use transparent::bundle::pq::PqKeyIndex;
+
+/// The context string of both key trees, as specified in ZIP 333.
+#[cfg(feature = "pq-transparent")]
 const CONTEXT_STRING: &[u8] = b"Zcash PQ transparent keys";
-/// The number of the ZIP that defines the key tree.
-const ZIP_NUMBER: u16 = 333;
+/// The ZIP number of the key tree of ZIP 333: the path element after `m_pq`.
+const ZIP_333_NUMBER: u16 = 333;
+/// The ZIP number of the key tree of the draft Revision 1 of ZIP 48: the path element
+/// after `m_pq`.
+const ZIP_48_NUMBER: u16 = 48;
+/// `PQScriptType` of the draft Revision 1 of ZIP 48: the path element after the account in
+/// the key tree of ZIP 48.
+const ZIP_48_PQ_SCRIPT_TYPE: u32 = 133_273;
 /// The size of the cryptovalue that ZIP 32 registered key derivation gives.
+#[cfg(feature = "pq-transparent")]
 const CRYPTOVALUE_BYTES: usize = 64;
 /// The shortest wallet seed that ZIP 32 allows.
+#[cfg(feature = "pq-transparent")]
 pub const MIN_SEED_BYTES: usize = 32;
 /// The longest wallet seed that ZIP 32 allows.
+#[cfg(feature = "pq-transparent")]
 pub const MAX_SEED_BYTES: usize = 252;
 /// The child index, before hardening, of the external scope in the ZIP 333 key tree.
 const EXTERNAL_SCOPE_INDEX: u32 = 0;
 /// The child index, before hardening, of the internal scope in the ZIP 333 key tree.
 const INTERNAL_SCOPE_INDEX: u32 = 1;
-/// The number of key indices in a scope: 2<sup>31</sup>, the number of hardened child
-/// indices in ZIP 32.
-const KEY_INDEX_COUNT: u32 = 1 << 31;
-
 // The secret `K` and the public seed `S` are a prefix of the cryptovalue.
+#[cfg(feature = "pq-transparent")]
 const _: () = assert!(SECRET_BYTES + PUBLIC_SEED_BYTES <= CRYPTOVALUE_BYTES);
 
-/// Returns the child index, before hardening, of `scope` in the key tree of [ZIP 333].
+/// Returns the child index, before hardening, of `scope` in a key tree: the `scope`
+/// element of the key tree of [ZIP 333], or the `change` element of the key tree of the
+/// draft Revision 1 of ZIP 48.
 ///
 /// [ZIP 333]: https://zips.z.cash/zip-0333#key-origin
 const fn scope_index(scope: Scope) -> u32 {
@@ -55,40 +80,121 @@ const fn scope_index(scope: Scope) -> u32 {
     }
 }
 
-/// The index of a post-quantum transparent key within its scope, as specified in
-/// [ZIP 333]: below 2<sup>31</sup>. ZIP 333 derives the key at the hardened child of
-/// this index, so it is a different quantity from a BIP 44 address index.
-///
-/// [ZIP 333]: https://zips.z.cash/zip-0333#key-origin
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct PqKeyIndex(u32);
+impl BoundedIndex for PqKeyIndex {
+    const MAX: Self = PqKeyIndex::MAX;
 
-impl PqKeyIndex {
-    /// The first key index.
-    pub const ZERO: Self = Self(0);
-
-    /// Returns the key index `index`, or `None` if it is 2<sup>31</sup> or more.
-    pub const fn from_u32(index: u32) -> Option<Self> {
-        if index < KEY_INDEX_COUNT {
-            Some(Self(index))
-        } else {
-            None
-        }
+    fn from_index(i: u32) -> Option<Self> {
+        PqKeyIndex::from_u32(i)
     }
 
-    /// Returns the index as an integer.
-    pub const fn to_u32(self) -> u32 {
-        self.0
+    fn index(self) -> u32 {
+        self.to_u32()
     }
 }
 
-/// The origin of a post-quantum transparent key in the key tree of [ZIP 333].
+/// A key tree that holds post-quantum transparent keys.
+///
+/// Each key tree is a ZIP 32 registered subtree under the context string of [ZIP 333]. In
+/// the paths below, `m_pq` is the key that ZIP 32 registered key derivation computes from
+/// the seed and that context string. Every path element is hardened, and the last element
+/// has the tag `[scheme, mode]`.
 ///
 /// [ZIP 333]: https://zips.z.cash/zip-0333#key-origin
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PqKeyTree {
+    /// The key tree of [ZIP 333], which holds the keys of single-key addresses:
+    ///
+    /// ```text
+    /// m_pq / 333' / coin_type' / account' / scope' / (key_index', [scheme, mode])
+    /// ```
+    ///
+    /// [ZIP 333]: https://zips.z.cash/zip-0333#key-origin
+    Zip333,
+    /// The key tree of the draft Revision 1 of [ZIP 48], which holds the keys of the
+    /// members of threshold wallets:
+    ///
+    /// ```text
+    /// m_pq / 48' / coin_type' / account' / 133273' / change' / (key_index', [scheme, mode])
+    /// ```
+    ///
+    /// 133273 is `PQScriptType` of the draft. The `change` element is the child index of
+    /// the scope, and the draft defines only the external scope, with child index 0. Each
+    /// member of a threshold wallet derives one key for each address of the wallet: the
+    /// key at key index `i` is the member's key of the address at index `i`.
+    ///
+    /// [ZIP 48]: https://zips.z.cash/zip-0048
+    Zip48Threshold,
+}
+
+impl PqKeyTree {
+    /// Returns the ZIP number of the key tree: the path element after `m_pq`. It is 333
+    /// for [`PqKeyTree::Zip333`] and 48 for [`PqKeyTree::Zip48Threshold`].
+    pub const fn zip_number(self) -> u16 {
+        match self {
+            Self::Zip333 => ZIP_333_NUMBER,
+            Self::Zip48Threshold => ZIP_48_NUMBER,
+        }
+    }
+
+    /// Returns the key tree that has the ZIP number `zip_number`, or `None` if no key
+    /// tree has it.
+    fn from_zip_number(zip_number: u32) -> Option<Self> {
+        [Self::Zip333, Self::Zip48Threshold]
+            .into_iter()
+            .find(|tree| u32::from(tree.zip_number()) == zip_number)
+    }
+}
+
+/// An error parsing the registered path of a post-quantum transparent key with
+/// [`PqKeyOrigin::from_registered_path`]: the path is not a path of a [`PqKeyTree`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PqKeyPathError {
+    /// No key tree has this ZIP number.
+    UnknownZipNumber(u32),
+    /// The path does not have the number of elements that its key tree specifies.
+    WrongLength,
+    /// The first element of the path is not the coin type of the network.
+    WrongCoinType,
+    /// The account element is not a ZIP 32 account: it is 2<sup>31</sup> or more.
+    InvalidAccount,
+    /// The scope element is not the child index of a scope that the key tree defines.
+    InvalidScope,
+    /// The element after the account of a key of [`PqKeyTree::Zip48Threshold`] is not
+    /// `PQScriptType` of the draft Revision 1 of ZIP 48.
+    WrongScriptType,
+    /// The key index is not a [`PqKeyIndex`]: it is 2<sup>31</sup> or more.
+    InvalidKeyIndex,
+}
+
+impl fmt::Display for PqKeyPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownZipNumber(zip_number) => {
+                write!(f, "no PQ key tree has the ZIP number {zip_number}")
+            }
+            Self::WrongLength => f.write_str("the PQ key path has the wrong number of elements"),
+            Self::WrongCoinType => {
+                f.write_str("the PQ key path does not start with the coin type of the network")
+            }
+            Self::InvalidAccount => f.write_str("the PQ key path has an invalid account"),
+            Self::InvalidScope => f.write_str("the PQ key path has an invalid scope"),
+            Self::WrongScriptType => f.write_str("the PQ key path has the wrong script type"),
+            Self::InvalidKeyIndex => f.write_str("the PQ key path has an invalid key index"),
+        }
+    }
+}
+
+impl core::error::Error for PqKeyPathError {}
+
+/// The origin of a post-quantum transparent key: its key tree, and its path in that tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PqKeyOrigin {
+    tree: PqKeyTree,
     network: NetworkType,
     account: AccountId,
+    // Invariant: `scope` is a scope that `tree` defines. The key tree of ZIP 48 defines
+    // only the external scope.
     scope: Scope,
     index: PqKeyIndex,
     scheme: Scheme,
@@ -96,14 +202,19 @@ pub struct PqKeyOrigin {
 }
 
 impl PqKeyOrigin {
-    /// Constructs a key origin from its fields.
+    /// Constructs the origin of a key in the key tree of [ZIP 333].
     ///
-    /// [ZIP 333] requires a wallet to use one mode for all keys of an account –
-    /// [`KeyMode::default`], the regular mode, unless its user chooses the high-volume
-    /// mode – and to record that mode. This type does not enforce it.
+    /// - Preconditions: none.
+    /// - Inputs: `network`, `account`, `scope` and `index` name the path of the key.
+    ///   `scheme` and `mode` are its signature scheme and its key mode. [ZIP 333] requires
+    ///   a wallet to use one mode for all keys of an account, and to record that mode. The
+    ///   mode is [`KeyMode::default`], the regular mode, unless the user of the wallet
+    ///   chooses the high-volume mode. This function does not check that requirement.
+    /// - Outputs: the origin. Its key tree is [`PqKeyTree::Zip333`].
+    /// - Side effects: none.
     ///
     /// [ZIP 333]: https://zips.z.cash/zip-0333#key-origin
-    pub fn new(
+    pub fn zip333(
         network: NetworkType,
         account: AccountId,
         scope: Scope,
@@ -112,6 +223,7 @@ impl PqKeyOrigin {
         mode: KeyMode,
     ) -> Self {
         Self {
+            tree: PqKeyTree::Zip333,
             network,
             account,
             scope,
@@ -119,6 +231,38 @@ impl PqKeyOrigin {
             scheme,
             mode,
         }
+    }
+
+    /// Constructs the origin of a key in the key tree of the draft Revision 1 of ZIP 48,
+    /// which holds the keys of the members of threshold wallets.
+    ///
+    /// - Preconditions: none.
+    /// - Inputs: `network`, `account` and `index` name the path of the key. `scheme` and
+    ///   `mode` are its signature scheme and its key mode.
+    /// - Outputs: the origin. Its key tree is [`PqKeyTree::Zip48Threshold`]. Its scope is
+    ///   [`Scope::External`], which is the only scope that the draft defines.
+    /// - Side effects: none.
+    pub fn zip48_threshold(
+        network: NetworkType,
+        account: AccountId,
+        index: PqKeyIndex,
+        scheme: Scheme,
+        mode: KeyMode,
+    ) -> Self {
+        Self {
+            tree: PqKeyTree::Zip48Threshold,
+            network,
+            account,
+            scope: Scope::External,
+            index,
+            scheme,
+            mode,
+        }
+    }
+
+    /// Returns the key tree.
+    pub fn tree(&self) -> PqKeyTree {
+        self.tree
     }
 
     /// Returns the network.
@@ -131,7 +275,8 @@ impl PqKeyOrigin {
         self.account
     }
 
-    /// Returns the scope.
+    /// Returns the scope. In [`PqKeyTree::Zip48Threshold`], the scope is the `change`
+    /// element of the path, and it is always [`Scope::External`].
     pub fn scope(&self) -> Scope {
         self.scope
     }
@@ -150,88 +295,206 @@ impl PqKeyOrigin {
     pub fn mode(&self) -> KeyMode {
         self.mode
     }
+
+    /// Returns the registered path of the key: the path elements after the ZIP number of
+    /// its key tree, before hardening.
+    ///
+    /// - Preconditions: none.
+    /// - Inputs: none.
+    /// - Outputs: the elements that [`PqKeyTree`] specifies for the key tree of the origin.
+    ///   The first element is the SLIP 44 coin type of the network, and the last element is
+    ///   the key index:
+    ///   - [`PqKeyTree::Zip333`]: `[coin_type, account, scope, key_index]`.
+    ///   - [`PqKeyTree::Zip48Threshold`]: `[coin_type, account, 133273, scope, key_index]`.
+    ///
+    ///   The scope element is 0 for the external scope and 1 for the internal scope. It is
+    ///   always 0 in [`PqKeyTree::Zip48Threshold`]. With [`Self::tree`], [`Self::scheme`]
+    ///   and [`Self::mode`], the path is the form of the origin that a PCZT key origin
+    ///   holds. [`Self::from_registered_path`] parses that form, and returns this origin
+    ///   for this path.
+    /// - Side effects: none.
+    pub fn registered_path(&self) -> Vec<u32> {
+        let coin_type = self.network.coin_type();
+        let account = u32::from(self.account);
+        let scope = scope_index(self.scope);
+        let key_index = self.index.to_u32();
+        match self.tree {
+            PqKeyTree::Zip333 => [coin_type, account, scope, key_index].to_vec(),
+            PqKeyTree::Zip48Threshold => {
+                [coin_type, account, ZIP_48_PQ_SCRIPT_TYPE, scope, key_index].to_vec()
+            }
+        }
+    }
+
+    /// Parses the registered path of a key of `network`.
+    ///
+    /// - Preconditions: none.
+    /// - Inputs: `zip_number` is the ZIP number of the key tree. `path` holds the path
+    ///   elements after the ZIP number, before hardening, in the form that
+    ///   [`Self::registered_path`] returns. `scheme` and `mode` are the signature scheme
+    ///   and the key mode.
+    /// - Outputs: the origin, or one of these errors:
+    ///   - [`PqKeyPathError::UnknownZipNumber`] if no [`PqKeyTree`] has `zip_number`;
+    ///   - [`PqKeyPathError::WrongLength`] if `path` does not have the number of elements
+    ///     that the key tree specifies;
+    ///   - [`PqKeyPathError::WrongCoinType`] if the first element is not the coin type of
+    ///     `network`;
+    ///   - [`PqKeyPathError::InvalidAccount`] if the account is 2<sup>31</sup> or more;
+    ///   - [`PqKeyPathError::InvalidScope`] if the scope element is not the child index of
+    ///     a scope that the key tree defines: 0 or 1 in [`PqKeyTree::Zip333`], and 0 in
+    ///     [`PqKeyTree::Zip48Threshold`];
+    ///   - [`PqKeyPathError::WrongScriptType`] if the element after the account of a key
+    ///     of [`PqKeyTree::Zip48Threshold`] is not 133273;
+    ///   - [`PqKeyPathError::InvalidKeyIndex`] if the key index is 2<sup>31</sup> or more.
+    ///
+    ///   The scheme and the mode are not checked.
+    /// - Side effects: none.
+    pub fn from_registered_path(
+        network: NetworkType,
+        zip_number: u32,
+        path: &[u32],
+        scheme: Scheme,
+        mode: KeyMode,
+    ) -> Result<Self, PqKeyPathError> {
+        let tree = PqKeyTree::from_zip_number(zip_number)
+            .ok_or(PqKeyPathError::UnknownZipNumber(zip_number))?;
+        let (coin_type, account, scope, key_index) = match (tree, path) {
+            (PqKeyTree::Zip333, &[coin_type, account, scope, key_index]) => {
+                let scope = match scope {
+                    EXTERNAL_SCOPE_INDEX => Scope::External,
+                    INTERNAL_SCOPE_INDEX => Scope::Internal,
+                    _ => return Err(PqKeyPathError::InvalidScope),
+                };
+                (coin_type, account, scope, key_index)
+            }
+            (PqKeyTree::Zip48Threshold, &[coin_type, account, script_type, scope, key_index]) => {
+                if script_type != ZIP_48_PQ_SCRIPT_TYPE {
+                    return Err(PqKeyPathError::WrongScriptType);
+                }
+                if scope != EXTERNAL_SCOPE_INDEX {
+                    return Err(PqKeyPathError::InvalidScope);
+                }
+                (coin_type, account, Scope::External, key_index)
+            }
+            _ => return Err(PqKeyPathError::WrongLength),
+        };
+        if coin_type != network.coin_type() {
+            return Err(PqKeyPathError::WrongCoinType);
+        }
+        let account = AccountId::try_from(account).map_err(|_| PqKeyPathError::InvalidAccount)?;
+        let index = PqKeyIndex::from_u32(key_index).ok_or(PqKeyPathError::InvalidKeyIndex)?;
+        // The match above gives only a scope that `tree` defines.
+        Ok(Self {
+            tree,
+            network,
+            account,
+            scope,
+            index,
+            scheme,
+            mode,
+        })
+    }
 }
 
-/// An error deriving a post-quantum transparent key: a case in which [ZIP 333] requires a
-/// signer to refuse.
+/// An error deriving a post-quantum transparent key: a case in which [ZIP 333] or the
+/// draft Revision 1 of [ZIP 48] requires a signer to refuse.
 ///
 /// [ZIP 333]: https://zips.z.cash/zip-0333#key-derivation
+/// [ZIP 48]: https://zips.z.cash/zip-0048
+#[cfg(feature = "pq-transparent")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PqDerivationError {
     /// The seed is not a ZIP 32 wallet seed: it is shorter than [`MIN_SEED_BYTES`] or
     /// longer than [`MAX_SEED_BYTES`].
     InvalidSeed,
-    /// ZIP 333 defines no key for this signature scheme.
+    /// Neither ZIP defines a key for this signature scheme.
     UnsupportedScheme(Scheme),
-    /// No Mainnet key may be derived while ZIP 333's context string is provisional.
-    ProvisionalMainnet,
-    /// No key of the internal scope may be derived under ZIP 333's initial restrictions.
+    /// No key of the internal scope may be derived: ZIP 333's initial restrictions exclude
+    /// the internal scope. An origin in [`PqKeyTree::Zip48Threshold`] never has the
+    /// internal scope.
     InternalScope,
 }
 
+#[cfg(feature = "pq-transparent")]
 impl fmt::Display for PqDerivationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidSeed => f.write_str("the seed is not a ZIP 32 wallet seed"),
             Self::UnsupportedScheme(scheme) => {
-                write!(f, "ZIP 333 defines no key for scheme {}", scheme.to_byte())
+                write!(f, "no key is defined for scheme {}", scheme.to_byte())
             }
-            Self::ProvisionalMainnet => {
-                f.write_str("Mainnet keys cannot be derived while ZIP 333 is provisional")
-            }
-            Self::InternalScope => {
-                f.write_str("internal-scope keys cannot be derived under ZIP 333's restrictions")
-            }
+            Self::InternalScope => f.write_str("keys of the internal scope cannot be derived"),
         }
     }
 }
 
+#[cfg(feature = "pq-transparent")]
 impl core::error::Error for PqDerivationError {}
 
-/// Derives the Bonsai signing key of `origin` from `seed`, as specified in [ZIP 333].
-///
-/// [ZIP 333]: https://zips.z.cash/zip-0333#key-derivation
-fn derive_signing_key(seed: &[u8], origin: &PqKeyOrigin) -> Result<SigningKey, PqDerivationError> {
-    if origin.network == NetworkType::Main {
-        Err(PqDerivationError::ProvisionalMainnet)
-    } else if origin.scope != Scope::External {
+/// Derives the secret ZIP 32 cryptovalue for either key tree.
+#[cfg(feature = "pq-transparent")]
+fn derive_cryptovalue(
+    seed: &[u8],
+    origin: &PqKeyOrigin,
+) -> Result<Zeroizing<[u8; CRYPTOVALUE_BYTES]>, PqDerivationError> {
+    if origin.scope != Scope::External {
         Err(PqDerivationError::InternalScope)
     } else if origin.scheme != Scheme::BONSAI {
         Err(PqDerivationError::UnsupportedScheme(origin.scheme))
     } else {
-        let tag = [origin.scheme.to_byte(), origin.mode.to_byte()];
-        let cryptovalue: Zeroizing<[u8; CRYPTOVALUE_BYTES]> = Zeroizing::new(
-            cryptovalue_from_subpath(
-                CONTEXT_STRING,
-                seed,
-                ZIP_NUMBER,
-                &[
-                    PathElement::new(ChildIndex::hardened(origin.network.coin_type()), &[]),
-                    PathElement::new(ChildIndex::hardened(u32::from(origin.account)), &[]),
-                    PathElement::new(ChildIndex::hardened(scope_index(origin.scope)), &[]),
-                    PathElement::new(ChildIndex::hardened(origin.index.to_u32()), &tag),
-                ],
-            )
+        let tag: &[u8] = &[origin.scheme.to_byte(), origin.mode.to_byte()];
+        let path = origin.registered_path();
+        // Every element of a registered path is below 2^31, so it can be hardened. Only the
+        // last element, the key index, has the tag.
+        let elements = path
+            .iter()
+            .enumerate()
+            .map(|(position, child)| {
+                let element_tag: &[u8] = if position + 1 == path.len() { tag } else { &[] };
+                PathElement::new(ChildIndex::hardened(*child), element_tag)
+            })
+            .collect::<Vec<_>>();
+        cryptovalue_from_subpath(CONTEXT_STRING, seed, origin.tree.zip_number(), &elements)
+            .map(Zeroizing::new)
             .map_err(|e| match e {
                 DerivationError::SeedInvalid => PqDerivationError::InvalidSeed,
                 // The context string is a valid constant, and the subpath is not empty.
                 DerivationError::ContextStringInvalid | DerivationError::SubpathEmpty => {
                     unreachable!("the context string and the subpath are valid")
                 }
-            })?,
-        );
-        // `K` is the first `SECRET_BYTES` bytes of the cryptovalue and `S` the next
-        // `PUBLIC_SEED_BYTES`; the rest is discarded.
-        let (secret, rest) = cryptovalue
-            .split_first_chunk::<SECRET_BYTES>()
-            .expect("the cryptovalue has at least `SECRET_BYTES + PUBLIC_SEED_BYTES` bytes");
-        let (public_seed, _) = rest
-            .split_first_chunk::<PUBLIC_SEED_BYTES>()
-            .expect("the cryptovalue has at least `SECRET_BYTES + PUBLIC_SEED_BYTES` bytes");
-        let secret = SigningSecret::from_bytes(*secret);
-        Ok(SigningKey::from_seed(origin.mode, &secret, public_seed))
+            })
     }
+}
+
+/// Derives the Bonsai signing key of `origin` from `seed`, as the ZIP of the key tree of
+/// `origin` specifies.
+///
+/// Preconditions: none.
+///
+/// Inputs: `seed` is a wallet seed. `origin` names the key.
+///
+/// Outputs: the key that Bonsai key generation gives in the mode of `origin` from the
+/// cryptovalue `C` of the path of `origin`. The secret `K` is bytes 0 to 39 of `C`, the
+/// public seed `S` is bytes 40 to 59, and the rest is discarded. The errors are:
+/// - [`PqDerivationError::InternalScope`] if the scope of `origin` is internal;
+/// - [`PqDerivationError::UnsupportedScheme`] if the scheme of `origin` is not Bonsai;
+/// - [`PqDerivationError::InvalidSeed`] if `seed` is not a ZIP 32 wallet seed.
+///
+/// Side effects: none.
+#[cfg(feature = "pq-transparent")]
+fn derive_signing_key(seed: &[u8], origin: &PqKeyOrigin) -> Result<SigningKey, PqDerivationError> {
+    let cryptovalue = derive_cryptovalue(seed, origin)?;
+    // `K` is the first `SECRET_BYTES` bytes of the cryptovalue and `S` the next
+    // `PUBLIC_SEED_BYTES`; the rest is discarded.
+    let (secret, rest) = cryptovalue
+        .split_first_chunk::<SECRET_BYTES>()
+        .expect("the cryptovalue has at least `SECRET_BYTES + PUBLIC_SEED_BYTES` bytes");
+    let (public_seed, _) = rest
+        .split_first_chunk::<PUBLIC_SEED_BYTES>()
+        .expect("the cryptovalue has at least `SECRET_BYTES + PUBLIC_SEED_BYTES` bytes");
+    let secret = SigningSecret::from_bytes(*secret);
+    Ok(SigningKey::from_seed(origin.mode, &secret, public_seed))
 }
 
 /// Returns the post-quantum P2SH receiver of `public_key`, as specified in [ZIP 333]: the
@@ -246,6 +509,7 @@ pub fn pq_receiver(public_key: &PublicKey) -> PqP2shReceiver {
 }
 
 /// An error of a [`SeedPqSigner`].
+#[cfg(feature = "pq-transparent")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PqSignError {
@@ -256,6 +520,7 @@ pub enum PqSignError {
     KeyMismatch,
 }
 
+#[cfg(feature = "pq-transparent")]
 impl fmt::Display for PqSignError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -267,6 +532,7 @@ impl fmt::Display for PqSignError {
     }
 }
 
+#[cfg(feature = "pq-transparent")]
 impl core::error::Error for PqSignError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
@@ -276,20 +542,20 @@ impl core::error::Error for PqSignError {
     }
 }
 
-/// A [`PqSigner`] that holds a wallet seed and derives post-quantum transparent keys
-/// under [ZIP 333].
+/// A [`PqSigner`] that holds a wallet seed and derives the post-quantum transparent keys
+/// of each [`PqKeyTree`] from the seed.
 ///
 /// The signer signs for the public keys registered with [`Self::register`]. In each
 /// [`PqSigner::sign`] call, it derives each key that the requests name once, and erases
 /// every derived key before it returns. Its [`Debug`] output shows only how many keys are
 /// registered.
-///
-/// [ZIP 333]: https://zips.z.cash/zip-0333
+#[cfg(feature = "pq-transparent")]
 pub struct SeedPqSigner {
     seed: SecretVec<u8>,
     keys: Vec<(PublicKey, PqKeyOrigin)>,
 }
 
+#[cfg(feature = "pq-transparent")]
 impl SeedPqSigner {
     /// Constructs a signer for `seed`, with no keys registered.
     ///
@@ -311,8 +577,8 @@ impl SeedPqSigner {
     ///
     /// # Errors
     ///
-    /// Returns a [`PqDerivationError`] in each case in which ZIP 333 requires a signer to
-    /// refuse to derive the key.
+    /// Returns a [`PqDerivationError`] in each case in which the ZIP of the key tree of
+    /// `origin` requires a signer to refuse to derive the key.
     pub fn public_key(&self, origin: &PqKeyOrigin) -> Result<PublicKey, PqDerivationError> {
         derive_signing_key(self.seed.expose_secret(), origin).map(|key| key.public_key())
     }
@@ -329,6 +595,7 @@ impl SeedPqSigner {
     }
 }
 
+#[cfg(feature = "pq-transparent")]
 impl fmt::Debug for SeedPqSigner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SeedPqSigner")
@@ -350,6 +617,7 @@ impl fmt::Debug for SeedPqSigner {
 /// - [`PqSignError::Derivation`] if the key of an origin cannot be derived.
 /// - [`PqSignError::KeyMismatch`] if the key derived for an origin does not have the
 ///   public key registered with it.
+#[cfg(feature = "pq-transparent")]
 fn derive_distinct_keys(
     seed: &[u8],
     registered: &[&(PublicKey, PqKeyOrigin)],
@@ -370,6 +638,7 @@ fn derive_distinct_keys(
     )
 }
 
+#[cfg(feature = "pq-transparent")]
 impl PqSigner for SeedPqSigner {
     type Error = PqSignError;
 
@@ -418,8 +687,366 @@ impl PqSigner for SeedPqSigner {
     }
 }
 
+/// Proptest strategies for the types of this module.
+#[cfg(any(test, feature = "test-dependencies"))]
+pub mod testing {
+    use proptest::prelude::*;
+
+    use super::PqKeyIndex;
+
+    /// Returns a strategy that generates a [`PqKeyIndex`] below `bound`.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs:
+    /// - `bound`: the exclusive upper bound of the generated index, clipped to the key index
+    ///   space. A `bound` of 0 acts as 1.
+    ///
+    /// Outputs: the strategy.
+    ///
+    /// Side effects: None.
+    pub fn arb_pq_key_index(bound: u32) -> impl Strategy<Value = PqKeyIndex> {
+        let bound = bound.clamp(1, PqKeyIndex::MAX.to_u32().saturating_add(1));
+        (0..bound).prop_map(|i| PqKeyIndex::from_u32(i).expect("index is in range"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use alloc::collections::BTreeSet;
+    use core::num::NonZeroU32;
+
+    use proptest::{collection::btree_set, prelude::*};
+    use transparent::bundle::pq::{
+        Scheme,
+        bonsai::{KeyMode, PublicKey},
+    };
+    use zcash_protocol::consensus::NetworkType;
+    use zip32::{AccountId, Scope};
+
+    use super::{
+        PqKeyIndex, PqKeyOrigin, PqKeyPathError, PqKeyTree, pq_receiver, scope_index,
+        testing::arb_pq_key_index,
+    };
+    use crate::keys::transparent::{
+        NonHardenedChildIndex,
+        window::{Window, testing::check_bounded_index_laws},
+    };
+
+    /// The number of positions from which the tests draw a set of positions; small, so that
+    /// windows overlap often.
+    const POSITION_BOUND: u32 = 64;
+
+    /// The largest small window size that the tests generate.
+    const MAX_WINDOW_SIZE: u32 = 12;
+
+    /// The first of the `POSITION_BOUND` positions at the end of the key index space.
+    const END_POSITIONS_START: u32 = PqKeyIndex::MAX.to_u32() - (POSITION_BOUND - 1);
+
+    /// Returns a strategy that generates a set of positions either at the start or at the end
+    /// of the key index space.
+    fn arb_positions() -> impl Strategy<Value = BTreeSet<u32>> {
+        prop_oneof![
+            btree_set(0..POSITION_BOUND, 0..24),
+            btree_set(END_POSITIONS_START..=PqKeyIndex::MAX.to_u32(), 0..24),
+        ]
+    }
+
+    /// Returns a strategy that generates a window size: either small, or large enough that a
+    /// window starting near the start of the key index space reaches its end.
+    fn arb_window_size() -> impl Strategy<Value = NonZeroU32> {
+        prop_oneof![1..=MAX_WINDOW_SIZE, END_POSITIONS_START..=u32::MAX]
+            .prop_map(|size| NonZeroU32::new(size).expect("each generated size is at least 1"))
+    }
+
+    /// An origin in `tree` with the external scope, which every key tree defines.
+    pub(super) fn external_origin(
+        tree: PqKeyTree,
+        network: NetworkType,
+        account: AccountId,
+        index: PqKeyIndex,
+        scheme: Scheme,
+        mode: KeyMode,
+    ) -> PqKeyOrigin {
+        match tree {
+            PqKeyTree::Zip333 => {
+                PqKeyOrigin::zip333(network, account, Scope::External, index, scheme, mode)
+            }
+            PqKeyTree::Zip48Threshold => {
+                PqKeyOrigin::zip48_threshold(network, account, index, scheme, mode)
+            }
+        }
+    }
+
+    /// A Testnet origin in `tree` with the external scope and the Bonsai scheme.
+    pub(super) fn origin_in(
+        tree: PqKeyTree,
+        account: u32,
+        index: u32,
+        mode: KeyMode,
+    ) -> PqKeyOrigin {
+        external_origin(
+            tree,
+            NetworkType::Test,
+            AccountId::try_from(account).unwrap(),
+            PqKeyIndex::from_u32(index).unwrap(),
+            Scheme::BONSAI,
+            mode,
+        )
+    }
+
+    /// An origin in the key tree of ZIP 333.
+    pub(super) fn origin(account: u32, index: u32, mode: KeyMode) -> PqKeyOrigin {
+        origin_in(PqKeyTree::Zip333, account, index, mode)
+    }
+
+    /// An origin in the key tree of ZIP 48, in the regular mode.
+    pub(super) fn threshold_origin(account: u32, index: u32) -> PqKeyOrigin {
+        origin_in(PqKeyTree::Zip48Threshold, account, index, KeyMode::Regular)
+    }
+
+    #[test]
+    fn key_trees_have_their_zip_numbers() {
+        assert_eq!(PqKeyTree::Zip333.zip_number(), 333);
+        assert_eq!(PqKeyTree::Zip48Threshold.zip_number(), 48);
+    }
+
+    #[test]
+    fn registered_paths_have_the_shape_of_their_key_tree() {
+        // ZIP 333: coin type, account, scope, key index.
+        assert_eq!(
+            origin(3, 5, KeyMode::Regular).registered_path(),
+            [1, 3, 0, 5]
+        );
+        // ZIP 48 Revision 1: coin type, account, script type 133273, change 0, key index.
+        assert_eq!(
+            threshold_origin(3, 5).registered_path(),
+            [1, 3, 133_273, 0, 5]
+        );
+        let internal = PqKeyOrigin::zip333(
+            NetworkType::Main,
+            AccountId::ZERO,
+            Scope::Internal,
+            PqKeyIndex::ZERO,
+            Scheme::BONSAI,
+            KeyMode::Regular,
+        );
+        assert_eq!(internal.registered_path(), [133, 0, 1, 0]);
+    }
+
+    #[test]
+    fn an_origin_in_the_zip_48_tree_has_the_external_scope() {
+        let origin = threshold_origin(3, 5);
+        assert_eq!(origin.tree(), PqKeyTree::Zip48Threshold);
+        assert_eq!(origin.scope(), Scope::External);
+    }
+
+    #[test]
+    fn parsing_accepts_only_the_paths_of_a_key_tree() {
+        let parse = |zip_number, path: &[u32]| {
+            PqKeyOrigin::from_registered_path(
+                NetworkType::Test,
+                zip_number,
+                path,
+                Scheme::BONSAI,
+                KeyMode::Regular,
+            )
+        };
+        // ZIP 333: coin type, account, scope 0 or 1, key index.
+        assert_eq!(
+            parse(333, &[1, 3, 0, 5]),
+            Ok(origin(3, 5, KeyMode::Regular))
+        );
+        assert_eq!(
+            parse(333, &[1, 3, 1, 5]).map(|origin| origin.scope()),
+            Ok(Scope::Internal)
+        );
+        assert_eq!(parse(333, &[1, 0, 2, 5]), Err(PqKeyPathError::InvalidScope));
+        assert_eq!(parse(333, &[1, 0, 0]), Err(PqKeyPathError::WrongLength));
+        assert_eq!(
+            parse(333, &[1, 0, 0, 5, 0]),
+            Err(PqKeyPathError::WrongLength)
+        );
+        // ZIP 48 Revision 1: coin type, account, script type 133273, change 0, key index.
+        assert_eq!(
+            parse(48, &[1, 2, 133_273, 0, 5]),
+            Ok(threshold_origin(2, 5))
+        );
+        assert_eq!(
+            parse(48, &[1, 2, 133_272, 0, 5]),
+            Err(PqKeyPathError::WrongScriptType)
+        );
+        assert_eq!(
+            parse(48, &[1, 2, 133_273, 1, 5]),
+            Err(PqKeyPathError::InvalidScope)
+        );
+        assert_eq!(
+            parse(48, &[1, 2, 133_273, 0]),
+            Err(PqKeyPathError::WrongLength)
+        );
+        assert_eq!(parse(48, &[1, 2, 0, 5]), Err(PqKeyPathError::WrongLength));
+        // Another ZIP number has no key tree.
+        assert_eq!(
+            parse(999, &[1, 7]),
+            Err(PqKeyPathError::UnknownZipNumber(999))
+        );
+        assert_eq!(
+            parse(334, &[1, 0, 0, 5]),
+            Err(PqKeyPathError::UnknownZipNumber(334))
+        );
+        // The coin type comes first and matches the network.
+        assert_eq!(
+            parse(333, &[133, 0, 0, 5]),
+            Err(PqKeyPathError::WrongCoinType)
+        );
+        assert_eq!(
+            parse(48, &[133, 0, 133_273, 0, 5]),
+            Err(PqKeyPathError::WrongCoinType)
+        );
+        // The account and the key index are below 2^31.
+        assert_eq!(
+            parse(333, &[1, 1 << 31, 0, 5]),
+            Err(PqKeyPathError::InvalidAccount)
+        );
+        assert_eq!(
+            parse(48, &[1, 0, 133_273, 0, 1 << 31]),
+            Err(PqKeyPathError::InvalidKeyIndex)
+        );
+        // Testnet and Regtest share a coin type.
+        assert_eq!(
+            PqKeyOrigin::from_registered_path(
+                NetworkType::Regtest,
+                333,
+                &[1, 0, 0, 0],
+                Scheme::BONSAI,
+                KeyMode::HighVolume,
+            )
+            .map(|origin| (origin.network(), origin.mode())),
+            Ok((NetworkType::Regtest, KeyMode::HighVolume))
+        );
+    }
+
+    /// The child indices below 2^31, which ZIP 32 can harden.
+    const UNHARDENED: core::ops::Range<u32> = 0..(1 << 31);
+
+    proptest! {
+        #[test]
+        fn parsing_the_registered_path_returns_the_origin(
+            // The scope of an origin in the ZIP 333 tree, or `None` for an origin in the
+            // ZIP 48 tree, whose constructor takes no scope.
+            zip_333_scope in prop_oneof![
+                Just(None),
+                Just(Some(Scope::External)),
+                Just(Some(Scope::Internal)),
+            ],
+            network in prop_oneof![
+                Just(NetworkType::Main),
+                Just(NetworkType::Test),
+                Just(NetworkType::Regtest),
+            ],
+            account in UNHARDENED,
+            index in UNHARDENED,
+            scheme in any::<u8>(),
+            high_volume in any::<bool>(),
+        ) {
+            let account = AccountId::try_from(account).unwrap();
+            let index = PqKeyIndex::from_u32(index).unwrap();
+            let scheme = Scheme::from_byte(scheme);
+            let mode = if high_volume { KeyMode::HighVolume } else { KeyMode::Regular };
+            let exp_origin = match zip_333_scope {
+                Some(scope) => PqKeyOrigin::zip333(network, account, scope, index, scheme, mode),
+                None => PqKeyOrigin::zip48_threshold(network, account, index, scheme, mode),
+            };
+            let zip_number = u32::from(exp_origin.tree().zip_number());
+            let path = exp_origin.registered_path();
+
+            let origin =
+                PqKeyOrigin::from_registered_path(network, zip_number, &path, scheme, mode);
+
+            prop_assert_eq!(origin, Ok(exp_origin));
+        }
+    }
+
+    #[test]
+    fn scopes_have_their_zip_333_child_indices() {
+        assert_eq!(scope_index(Scope::External), 0);
+        assert_eq!(scope_index(Scope::Internal), 1);
+    }
+
+    #[test]
+    fn receiver_of_the_zip_273_worked_example() {
+        let public_key = PublicKey::from_bytes(
+            &hex::decode(
+                "c7dafd90b356690c2fc2e5f89bbe5174172acde077a719deace0852d8a65eec1bbb72d4c40759d07",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let receiver = pq_receiver(&public_key);
+        assert_eq!(receiver.scheme().to_u8(), Scheme::BONSAI.to_byte());
+        assert_eq!(
+            hex::encode(receiver.commitment()),
+            "40ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303"
+        );
+    }
+
+    #[test]
+    fn key_indices_have_their_zip_333_range() {
+        // ZIP 32 has 2^31 hardened child indices.
+        const HARDENED_INDEX_COUNT: u32 = 1 << 31;
+        assert_eq!(
+            PqKeyIndex::from_u32(HARDENED_INDEX_COUNT - 1).map(PqKeyIndex::to_u32),
+            Some(HARDENED_INDEX_COUNT - 1)
+        );
+        assert_eq!(PqKeyIndex::from_u32(HARDENED_INDEX_COUNT), None);
+    }
+
+    #[test]
+    fn max_key_index_is_the_last_hardened_index() {
+        // ZIP 32 has 2^31 hardened child indices.
+        const HARDENED_INDEX_COUNT: u32 = 1 << 31;
+        assert_eq!(PqKeyIndex::MAX.to_u32(), HARDENED_INDEX_COUNT - 1);
+    }
+
+    proptest! {
+        #[test]
+        fn pq_key_index_satisfies_bounded_index_laws(
+            x in arb_pq_key_index(u32::MAX),
+            n in any::<u32>(),
+        ) {
+            check_bounded_index_laws(x, n);
+        }
+
+        #[test]
+        fn window_over_pq_key_index_equals_window_over_non_hardened_child_index(
+            positions in arb_positions(),
+            size in arb_window_size(),
+        ) {
+            let pq = positions
+                .iter()
+                .map(|p| PqKeyIndex::from_u32(*p).unwrap())
+                .collect::<BTreeSet<_>>();
+            let non_hardened = positions
+                .iter()
+                .map(|p| NonHardenedChildIndex::from_index(*p).unwrap())
+                .collect::<BTreeSet<_>>();
+            // Near the end of the index space, the window is clipped, or absent when the space
+            // is exhausted; both index types must agree in each case.
+            let pq_window = Window::compute(&pq, size)
+                .map(|window| (window.start().to_u32(), window.last().to_u32()));
+            let non_hardened_window = Window::compute(&non_hardened, size)
+                .map(|window| (window.start().index(), window.last().index()));
+            prop_assert_eq!(pq_window, non_hardened_window);
+        }
+    }
+}
+
+#[cfg(all(test, feature = "pq-transparent"))]
+#[rustfmt::skip]
+mod zip_0333;
+
+#[cfg(all(test, feature = "pq-transparent"))]
+mod derivation_tests {
     use alloc::{vec, vec::Vec};
 
     use secrecy::SecretVec;
@@ -443,8 +1070,11 @@ mod tests {
     use zip32::{AccountId, ChildIndex, Scope, registered::SecretKey};
 
     use super::{
-        MAX_SEED_BYTES, MIN_SEED_BYTES, PqDerivationError, PqKeyIndex, PqKeyOrigin, PqSignError,
-        SeedPqSigner, derive_distinct_keys, derive_signing_key, pq_receiver, scope_index,
+        EXTERNAL_SCOPE_INDEX, INTERNAL_SCOPE_INDEX, MAX_SEED_BYTES, MIN_SEED_BYTES,
+        PqDerivationError, PqKeyIndex, PqKeyOrigin, PqKeyTree, PqSignError, SeedPqSigner,
+        derive_cryptovalue, derive_distinct_keys, derive_signing_key, pq_receiver,
+        tests::{external_origin, origin, origin_in, threshold_origin},
+        zip_0333::{TEST_VECTORS, TestVector},
     };
 
     /// A seed of the shortest length ZIP 32 allows.
@@ -452,23 +1082,66 @@ mod tests {
     /// The signature digest that the tests sign. Its value is arbitrary.
     const DIGEST: [u8; 32] = [0x5a; 32];
 
-    fn origin(account: u32, index: u32, mode: KeyMode) -> PqKeyOrigin {
-        PqKeyOrigin::new(
-            NetworkType::Test,
-            AccountId::try_from(account).unwrap(),
-            Scope::External,
-            PqKeyIndex::from_u32(index).unwrap(),
-            Scheme::BONSAI,
-            mode,
-        )
-    }
-
     fn public_key(origin: &PqKeyOrigin) -> PublicKey {
         derive_signing_key(&SEED, origin).unwrap().public_key()
     }
 
-    // TODO(#3574): test key derivation and receiver derivation against the ZIP 333 test
-    // vectors.
+    #[test]
+    fn derivation_matches_the_zip_333_vectors() {
+        for &TestVector {
+            seed,
+            network,
+            account,
+            scope,
+            index,
+            scheme,
+            mode,
+            k: exp_k,
+            s: exp_s,
+            public_key: exp_public_key,
+            body: exp_body,
+            receiver: exp_receiver,
+        } in TEST_VECTORS
+        {
+            let network = match network {
+                "mainnet" => NetworkType::Main,
+                "testnet" => NetworkType::Test,
+                "regtest" => NetworkType::Regtest,
+                _ => panic!("unknown network in ZIP 333 vector: {network}"),
+            };
+            let scope = match u32::from(scope) {
+                EXTERNAL_SCOPE_INDEX => Scope::External,
+                INTERNAL_SCOPE_INDEX => Scope::Internal,
+                _ => panic!("unknown scope in ZIP 333 vector: {scope}"),
+            };
+            let origin = PqKeyOrigin::zip333(
+                network,
+                AccountId::try_from(account).unwrap(),
+                scope,
+                PqKeyIndex::from_u32(index).unwrap(),
+                Scheme::from_byte(scheme),
+                KeyMode::from_byte(mode).unwrap(),
+            );
+            let signer = SeedPqSigner::new(SecretVec::new(seed.to_vec())).unwrap();
+
+            let cryptovalue = derive_cryptovalue(seed, &origin).unwrap();
+            let public_key = signer.public_key(&origin).unwrap();
+            let body = public_key.single_key_body();
+            let receiver = pq_receiver(&public_key);
+
+            let (k, rest) = cryptovalue.split_at(exp_k.len());
+            let s = &rest[..exp_s.len()];
+            assert_eq!(k, &exp_k, "{origin:?}: secret K");
+            assert_eq!(s, &exp_s, "{origin:?}: public seed S");
+            assert_eq!(
+                public_key.as_bytes(),
+                &exp_public_key,
+                "{origin:?}: public key"
+            );
+            assert_eq!(body, exp_body, "{origin:?}: single-key body");
+            assert_eq!(receiver.to_bytes(), exp_receiver, "{origin:?}: receiver");
+        }
+    }
 
     #[test]
     fn derivation_follows_the_zip_333_path() {
@@ -492,14 +1165,32 @@ mod tests {
         assert_eq!(public_key(&origin), expected.public_key());
     }
 
-    /// A known answer computed by this implementation, so that a change to the derivation
-    /// cannot go unnoticed. It is not a ZIP 333 test vector.
     #[test]
-    fn derivation_keeps_its_known_answer() {
-        assert_eq!(
-            hex::encode(public_key(&origin(0, 0, KeyMode::Regular)).as_bytes()),
-            "ef3e3559baaf7d7f467a4d469b909641e26581520fd3c34698adb77e588eead54f7ebba53fcbe063"
+    fn derivation_follows_the_zip_48_path() {
+        // m_pq / 48' / 1' / 3' / 133273' / 0' / (5', [1, 0]): the Testnet coin type,
+        // account 3, the script type, the external branch, key index 5, Bonsai and the
+        // regular mode.
+        let cryptovalue = SecretKey::from_subpath(b"Zcash PQ transparent keys", &SEED, 48, &[])
+            .unwrap()
+            .derive_child(ChildIndex::hardened(1))
+            .derive_child(ChildIndex::hardened(3))
+            .derive_child(ChildIndex::hardened(133_273))
+            .derive_child(ChildIndex::hardened(0))
+            .derive_child_cryptovalue(ChildIndex::hardened(5), &[1, 0]);
+        let expected = SigningKey::from_seed(
+            KeyMode::Regular,
+            &SigningSecret::from_bytes(cryptovalue[..40].try_into().unwrap()),
+            cryptovalue[40..60].try_into().unwrap(),
         );
+        assert_eq!(public_key(&threshold_origin(3, 5)), expected.public_key());
+    }
+
+    #[test]
+    fn the_key_tree_selects_a_different_key() {
+        let threshold = public_key(&threshold_origin(0, 0));
+        assert_ne!(threshold, public_key(&origin(0, 0, KeyMode::Regular)));
+        assert_ne!(threshold, public_key(&threshold_origin(0, 1)));
+        assert_ne!(threshold, public_key(&threshold_origin(1, 0)));
     }
 
     #[test]
@@ -512,7 +1203,7 @@ mod tests {
         assert_ne!(other_seed.public_key(), base);
         // Testnet and Regtest share a SLIP 44 coin type, so they share keys. The scope and
         // the scheme have only one derivable value each under ZIP 333 today.
-        let regtest = PqKeyOrigin::new(
+        let regtest = PqKeyOrigin::zip333(
             NetworkType::Regtest,
             AccountId::ZERO,
             Scope::External,
@@ -525,7 +1216,29 @@ mod tests {
 
     #[test]
     fn derivation_refuses_what_zip_333_forbids() {
-        let valid = origin(0, 0, KeyMode::Regular);
+        derivation_refuses_what_its_zip_forbids(PqKeyTree::Zip333);
+        // Only the ZIP 333 tree has origins with the internal scope.
+        let internal = PqKeyOrigin::zip333(
+            NetworkType::Test,
+            AccountId::ZERO,
+            Scope::Internal,
+            PqKeyIndex::ZERO,
+            Scheme::BONSAI,
+            KeyMode::Regular,
+        );
+        assert_eq!(
+            derive_signing_key(&SEED, &internal).err(),
+            Some(PqDerivationError::InternalScope)
+        );
+    }
+
+    #[test]
+    fn derivation_refuses_what_zip_48_forbids() {
+        derivation_refuses_what_its_zip_forbids(PqKeyTree::Zip48Threshold);
+    }
+
+    fn derivation_refuses_what_its_zip_forbids(tree: PqKeyTree) {
+        let valid = origin_in(tree, 0, 0, KeyMode::Regular);
         let refuse = |seed: &[u8], origin: &PqKeyOrigin| derive_signing_key(seed, origin).err();
         assert_eq!(
             refuse(&[7; MIN_SEED_BYTES - 1], &valid),
@@ -535,33 +1248,17 @@ mod tests {
             refuse(&[7; MAX_SEED_BYTES + 1], &valid),
             Some(PqDerivationError::InvalidSeed)
         );
-        let with = |network, scope, scheme| {
-            PqKeyOrigin::new(
-                network,
-                valid.account(),
-                scope,
-                valid.index(),
-                scheme,
-                valid.mode(),
-            )
-        };
-        assert_eq!(
-            refuse(
-                &SEED,
-                &with(NetworkType::Main, Scope::External, Scheme::BONSAI)
-            ),
-            Some(PqDerivationError::ProvisionalMainnet)
-        );
-        assert_eq!(
-            refuse(
-                &SEED,
-                &with(NetworkType::Test, Scope::Internal, Scheme::BONSAI)
-            ),
-            Some(PqDerivationError::InternalScope)
-        );
         let unknown = Scheme::from_byte(u8::MAX);
+        let unknown_scheme = external_origin(
+            tree,
+            NetworkType::Test,
+            valid.account(),
+            valid.index(),
+            unknown,
+            valid.mode(),
+        );
         assert_eq!(
-            refuse(&SEED, &with(NetworkType::Test, Scope::External, unknown)),
+            refuse(&SEED, &unknown_scheme),
             Some(PqDerivationError::UnsupportedScheme(unknown))
         );
         // The longest seed ZIP 32 allows is accepted.
@@ -569,20 +1266,31 @@ mod tests {
     }
 
     #[test]
-    fn receiver_of_the_zip_273_worked_example() {
-        let public_key = PublicKey::from_bytes(
-            &hex::decode(
-                "c7dafd90b356690c2fc2e5f89bbe5174172acde077a719deace0852d8a65eec1bbb72d4c40759d07",
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let receiver = pq_receiver(&public_key);
-        assert_eq!(receiver.scheme().to_u8(), Scheme::BONSAI.to_byte());
-        assert_eq!(
-            hex::encode(receiver.commitment()),
-            "40ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303"
+    fn a_mainnet_origin_in_the_zip_333_tree_derives_its_own_key() {
+        a_mainnet_origin_derives_its_own_key(PqKeyTree::Zip333);
+    }
+
+    #[test]
+    fn a_mainnet_origin_in_the_zip_48_tree_derives_its_own_key() {
+        a_mainnet_origin_derives_its_own_key(PqKeyTree::Zip48Threshold);
+    }
+
+    /// Checks that a Mainnet origin in `tree` derives a key, and that the key differs from
+    /// the key of the Testnet origin with the same account and key index.
+    fn a_mainnet_origin_derives_its_own_key(tree: PqKeyTree) {
+        let testnet = origin_in(tree, 3, 5, KeyMode::Regular);
+        let mainnet = external_origin(
+            tree,
+            NetworkType::Main,
+            testnet.account(),
+            testnet.index(),
+            testnet.scheme(),
+            testnet.mode(),
         );
+        let mainnet_key = derive_signing_key(&SEED, &mainnet)
+            .expect("a Mainnet key can be derived")
+            .public_key();
+        assert_ne!(mainnet_key, public_key(&testnet));
     }
 
     /// The error type of the signing calls in these tests.
@@ -605,8 +1313,11 @@ mod tests {
     }
 
     #[test]
-    fn a_derived_key_spends_its_receiver() {
-        let origin = origin(0, 0, KeyMode::Regular);
+    fn a_derived_mainnet_key_spends_its_receiver() {
+        let origin = PqKeyOrigin {
+            network: NetworkType::Main,
+            ..origin(0, 0, KeyMode::Regular)
+        };
         let mut signer = SeedPqSigner::new(SecretVec::new(SEED.to_vec())).unwrap();
         let public_key = signer.public_key(&origin).unwrap();
         signer.register(origin, public_key);
@@ -733,6 +1444,21 @@ mod tests {
     }
 
     #[test]
+    fn the_signer_signs_with_a_registered_threshold_key() {
+        let origin = threshold_origin(0, 0);
+        let mut signer = SeedPqSigner::new(SecretVec::new(SEED.to_vec())).unwrap();
+        let public_key = signer.public_key(&origin).unwrap();
+        signer.register(origin, public_key);
+        let PqSigningOutcome::Signed(signatures) = signer
+            .sign(&[PqSigningRequest::new(public_key, DIGEST)])
+            .unwrap()
+        else {
+            panic!("the signer holds the registered key");
+        };
+        assert!(public_key.verify(&DIGEST, &signatures[0]));
+    }
+
+    #[test]
     fn the_signer_derives_each_distinct_key_once() {
         let pair = |index| {
             let origin = origin(0, index, KeyMode::Regular);
@@ -750,20 +1476,18 @@ mod tests {
     fn the_signer_reports_a_registered_origin_it_cannot_derive() {
         let mut signer = SeedPqSigner::new(SecretVec::new(SEED.to_vec())).unwrap();
         let public_key = public_key(&origin(0, 0, KeyMode::Regular));
-        let mainnet = PqKeyOrigin::new(
-            NetworkType::Main,
+        let internal = PqKeyOrigin::zip333(
+            NetworkType::Test,
             AccountId::ZERO,
-            Scope::External,
+            Scope::Internal,
             PqKeyIndex::ZERO,
             Scheme::BONSAI,
             KeyMode::Regular,
         );
-        signer.register(mainnet, public_key);
+        signer.register(internal, public_key);
         assert_eq!(
             signer.sign(&[PqSigningRequest::new(public_key, DIGEST)]),
-            Err(PqSignError::Derivation(
-                PqDerivationError::ProvisionalMainnet
-            ))
+            Err(PqSignError::Derivation(PqDerivationError::InternalScope))
         );
     }
 
@@ -775,23 +1499,6 @@ mod tests {
                 Some(PqDerivationError::InvalidSeed)
             );
         }
-    }
-
-    #[test]
-    fn scopes_have_their_zip_333_child_indices() {
-        assert_eq!(scope_index(Scope::External), 0);
-        assert_eq!(scope_index(Scope::Internal), 1);
-    }
-
-    #[test]
-    fn key_indices_have_their_zip_333_range() {
-        // ZIP 32 has 2^31 hardened child indices.
-        const HARDENED_INDEX_COUNT: u32 = 1 << 31;
-        assert_eq!(
-            PqKeyIndex::from_u32(HARDENED_INDEX_COUNT - 1).map(PqKeyIndex::to_u32),
-            Some(HARDENED_INDEX_COUNT - 1)
-        );
-        assert_eq!(PqKeyIndex::from_u32(HARDENED_INDEX_COUNT), None);
     }
 
     #[test]
