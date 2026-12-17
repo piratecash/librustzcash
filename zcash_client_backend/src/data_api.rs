@@ -110,12 +110,16 @@ use crate::{
 use {
     crate::{fees::StandardFeeRule, wallet::TransparentAddressMetadata},
     getset::{CopyGetters, Getters},
-    std::time::SystemTime,
+    std::{ops::RangeInclusive, time::SystemTime},
     transparent::{
         address::TransparentAddress,
         bundle::{OutPoint, TxOut},
     },
-    zcash_keys::keys::transparent::TransparentKeyScope,
+    zcash_address::unified::PqP2shReceiver,
+    zcash_keys::{
+        address::TransparentReceiver,
+        keys::transparent::{TransparentKeyScope, pq::PqKeyIndex},
+    },
     zcash_primitives::transaction::fees::transparent::OutputView as _,
 };
 
@@ -169,7 +173,7 @@ pub enum TransparentKeyOrigin {
 
 /// A mapping from transparent addresses to their key origin and balance.
 #[cfg(feature = "transparent-inputs")]
-pub type TransparentBalances = HashMap<TransparentAddress, (TransparentKeyOrigin, Balance)>;
+pub type TransparentBalances = HashMap<TransparentReceiver, (TransparentKeyOrigin, Balance)>;
 
 /// The height of subtree roots in the Sapling note commitment tree.
 ///
@@ -1326,7 +1330,7 @@ pub enum OutputStatusFilter {
 pub struct TransactionsInvolvingAddress {
     /// The address to request transactions and/or UTXOs for.
     #[getset(get_copy = "pub")]
-    address: TransparentAddress,
+    address: TransparentReceiver,
     /// Only transactions mined at heights greater than or equal to this height should be
     /// returned.
     #[getset(get_copy = "pub")]
@@ -1450,7 +1454,7 @@ impl TransactionDataRequest {
     /// See [`TransactionDataRequest::TransactionsInvolvingAddress`] for more information.
     #[cfg(feature = "transparent-inputs")]
     pub fn transactions_involving_address(
-        address: TransparentAddress,
+        address: impl Into<TransparentReceiver>,
         block_range_start: BlockHeight,
         block_range_end: Option<BlockHeight>,
         request_at: Option<SystemTime>,
@@ -1458,13 +1462,69 @@ impl TransactionDataRequest {
         output_status_filter: OutputStatusFilter,
     ) -> Self {
         TransactionDataRequest::TransactionsInvolvingAddress(TransactionsInvolvingAddress {
-            address,
+            address: address.into(),
             block_range_start,
             block_range_end,
             request_at,
             tx_status_filter,
             output_status_filter,
         })
+    }
+}
+
+/// A request for the post-quantum P2SH receivers of an account in the external key scope, at a
+/// range of [ZIP 333] key indices.
+///
+/// No party can derive a post-quantum public key from public data, so a wallet holds only the
+/// receivers that a signer has given it and the receivers that the post-quantum list of the
+/// account's UIVK carries. The application obtains the receivers for [`Self::indices`] from the
+/// account's signer and passes them to [`WalletWrite::store_pq_p2sh_receivers`], which states
+/// the key origin of each receiver. The caller takes the ZIP 32 account index of each key
+/// origin from the account's [`Account::source`]: the account index of its
+/// [`AccountSource::key_derivation`].
+///
+/// If the account has no key derivation ([`AccountSource::key_derivation`] returns `None`, as
+/// for a viewing key imported without derivation metadata), the wallet knows no ZIP 32 account
+/// index for it, and only a signer that knows the account's derivation can supply the
+/// receivers. Without such a signer, the receivers come only from the account's UIVK, and the
+/// application cannot satisfy the request.
+///
+/// [ZIP 333]: https://zips.z.cash/zip-0333
+#[cfg(feature = "transparent-inputs")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqReceiverRequest<AccountId> {
+    account_id: AccountId,
+    indices: RangeInclusive<PqKeyIndex>,
+}
+
+#[cfg(feature = "transparent-inputs")]
+impl<AccountId> PqReceiverRequest<AccountId> {
+    /// Constructs a request from its parts.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs:
+    /// - `account_id`: the account whose receivers the wallet requests.
+    /// - `indices`: the key indices whose receivers the wallet requests.
+    ///
+    /// Outputs: the request.
+    ///
+    /// Side effects: None.
+    pub fn from_parts(account_id: AccountId, indices: RangeInclusive<PqKeyIndex>) -> Self {
+        Self {
+            account_id,
+            indices,
+        }
+    }
+
+    /// Returns the account whose receivers the wallet requests.
+    pub fn account_id(&self) -> &AccountId {
+        &self.account_id
+    }
+
+    /// Returns the key indices whose receivers the wallet requests.
+    pub fn indices(&self) -> &RangeInclusive<PqKeyIndex> {
+        &self.indices
     }
 }
 
@@ -1734,6 +1794,73 @@ impl AccountMeta {
         .into_iter()
         .flatten()
         .reduce(|a, b| (a + b).expect("Does not overflow Zcash maximum value."))
+    }
+}
+
+/// The expiry of a transaction, as specified in [ZIP 203]: either the last height at which the
+/// transaction can be mined, or [`TransactionExpiry::NEVER`] for a transaction that never
+/// expires, whose expiry height field is zero.
+///
+/// [ZIP 203]: https://zips.z.cash/zip-0203
+#[cfg(feature = "transparent-inputs")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TransactionExpiry(Option<NonZeroU32>);
+
+#[cfg(feature = "transparent-inputs")]
+impl TransactionExpiry {
+    /// A transaction that never expires.
+    pub const NEVER: Self = TransactionExpiry(None);
+
+    /// Interprets the expiry height field of a transaction.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `height`: the value of the transaction's expiry height field.
+    ///
+    /// Outputs: [`TransactionExpiry::NEVER`] if `height` is zero, which [ZIP 203] specifies as
+    /// a transaction that never expires; otherwise an expiry at `height`.
+    ///
+    /// Side effects: None.
+    ///
+    /// [ZIP 203]: https://zips.z.cash/zip-0203
+    pub fn from_expiry_height(height: BlockHeight) -> Self {
+        TransactionExpiry(NonZeroU32::new(u32::from(height)))
+    }
+
+    /// Returns the last height at which the transaction can be mined.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: None.
+    ///
+    /// Outputs: the last height at which the transaction can be mined, or `None` if it never
+    /// expires.
+    ///
+    /// Side effects: None.
+    pub fn last_minable_height(&self) -> Option<BlockHeight> {
+        self.0.map(|h| BlockHeight::from(h.get()))
+    }
+}
+
+#[cfg(all(test, feature = "transparent-inputs"))]
+mod transaction_expiry_tests {
+    use proptest::prelude::*;
+    use zcash_protocol::consensus::H0;
+
+    use super::{TransactionExpiry, testing::arb_expiry_height_field};
+
+    proptest! {
+        /// An expiry height field of zero means that the transaction never expires; any other
+        /// field is the last height at which the transaction can be mined.
+        #[test]
+        fn transaction_expiry_is_never_exactly_for_a_zero_field(
+            expiry_height in arb_expiry_height_field(),
+        ) {
+            let exp_last_minable_height = (expiry_height != H0).then_some(expiry_height);
+            let expiry = TransactionExpiry::from_expiry_height(expiry_height);
+            prop_assert_eq!(expiry.last_minable_height(), exp_last_minable_height);
+            prop_assert_eq!(expiry == TransactionExpiry::NEVER, expiry_height == H0);
+        }
     }
 }
 
@@ -2040,7 +2167,7 @@ pub trait InputSource {
     #[cfg(feature = "transparent-inputs")]
     fn get_spendable_transparent_outputs(
         &self,
-        _address: &TransparentAddress,
+        _address: &TransparentReceiver,
         _target_height: TargetHeight,
         _confirmations_policy: ConfirmationsPolicy,
         _output_filter: CoinbaseFilter,
@@ -2067,7 +2194,7 @@ pub trait InputSource {
     #[cfg(feature = "transparent-inputs")]
     fn get_spendable_transparent_outputs_for_addresses(
         &self,
-        addresses: &[TransparentAddress],
+        addresses: &[TransparentReceiver],
         target_height: TargetHeight,
         confirmations_policy: ConfirmationsPolicy,
         output_filter: CoinbaseFilter,
@@ -2097,7 +2224,7 @@ pub trait InputSource {
     #[cfg(feature = "transparent-inputs")]
     fn get_immature_coinbase_outputs_for_addresses(
         &self,
-        _addresses: &[TransparentAddress],
+        _addresses: &[TransparentReceiver],
         _target_height: TargetHeight,
         _output_filter: CoinbaseFilter,
     ) -> Result<Vec<WalletTransparentOutput<Self::AccountId>>, Self::Error> {
@@ -2127,6 +2254,9 @@ pub trait InputSource {
     /// may be less than `target_value`; the caller's input-selection loop is expected to surface
     /// this as an `InsufficientFunds` error, the same as for any other value shortfall.
     ///
+    /// `tx_version` is the version of the transaction that spends the outputs. The size of a
+    /// transparent input, and therefore the fee of each gathered output, depends on the version.
+    ///
     /// `fee_rule` is fixed to [`StandardFeeRule`] (rather than being generic over the caller's
     /// actual [`ChangeStrategy`]) so that implementations of this method do not need to be
     /// generic over an arbitrary fee rule type. This is a heuristic bound only: the transaction's
@@ -2138,8 +2268,9 @@ pub trait InputSource {
     /// eligible output up to `max_inputs`.
     ///
     /// When `address_allow_list` is `Some`, only outputs received at one of the listed
-    /// transparent addresses are eligible; when `None`, outputs received at any of the
-    /// account's transparent addresses are eligible. The restriction must be applied
+    /// transparent receivers are eligible, including receivers with no legacy address. `Some`
+    /// with an empty list permits no outputs. With `None`, any of the account's transparent
+    /// receivers are eligible. The restriction must be applied
     /// *within* the gather (not to its results), so that outputs excluded by the allow list
     /// do not consume the value bound.
     ///
@@ -2154,9 +2285,10 @@ pub trait InputSource {
         &self,
         account: Self::AccountId,
         target_height: TargetHeight,
+        tx_version: zcash_primitives::transaction::TxVersion,
         confirmations_policy: ConfirmationsPolicy,
         output_filter: CoinbaseFilter,
-        address_allow_list: Option<&[TransparentAddress]>,
+        address_allow_list: Option<&[TransparentReceiver]>,
         target_value: TargetValue,
         max_inputs: usize,
         fee_rule: &StandardFeeRule,
@@ -2165,6 +2297,7 @@ pub trait InputSource {
         let _ = (
             account,
             target_height,
+            tx_version,
             confirmations_policy,
             output_filter,
             address_allow_list,
@@ -2566,7 +2699,7 @@ pub trait WalletRead {
     fn get_transparent_receiver_accounts(
         &self,
     ) -> Result<
-        HashMap<TransparentAddress, (Self::AccountId, Option<TransparentKeyScope>)>,
+        HashMap<TransparentReceiver, (Self::AccountId, Option<TransparentKeyScope>)>,
         Self::Error,
     >;
 
@@ -2594,7 +2727,7 @@ pub trait WalletRead {
         _account: Self::AccountId,
         _include_change: bool,
         _include_standalone: bool,
-    ) -> Result<HashMap<TransparentAddress, TransparentAddressMetadata>, Self::Error> {
+    ) -> Result<HashMap<TransparentReceiver, TransparentAddressMetadata>, Self::Error> {
         unimplemented!(
             "WalletRead::get_transparent_receivers must be overridden for wallets to use the `transparent-inputs` feature"
         )
@@ -2669,7 +2802,7 @@ pub trait WalletRead {
     fn get_transparent_address_metadata(
         &self,
         _account: Self::AccountId,
-        _address: &TransparentAddress,
+        _address: &TransparentReceiver,
     ) -> Result<Option<TransparentAddressMetadata>, Self::Error> {
         unimplemented!(
             "WalletRead::get_transparent_address_metadata must be overridden for wallets to use the `transparent-inputs` feature"
@@ -2685,7 +2818,7 @@ pub trait WalletRead {
     fn get_transparent_addresses_metadata(
         &self,
         account: Self::AccountId,
-        addresses: &[TransparentAddress],
+        addresses: &[TransparentReceiver],
     ) -> Result<Vec<Option<TransparentAddressMetadata>>, Self::Error> {
         addresses
             .iter()
@@ -2725,6 +2858,31 @@ pub trait WalletRead {
             "WalletRead::utxo_query_height must be overridden for wallets to use the `transparent-inputs` feature"
         )
     }
+
+    /// Returns the request for the post-quantum P2SH receivers that the wallet lacks for the
+    /// given account, in the external key scope.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs: `account_id`: the account.
+    ///
+    /// Outputs: `Some(request)` if the wallet lacks the receiver of a key index at or below the
+    /// last index of the account's watch window; the request covers every such index. `None`
+    /// if the wallet holds every receiver up to that index. Returns an error if the account is
+    /// unknown. The watch window is the [ZIP 333] window computed over every key index with a
+    /// mined payment, settled or not.
+    ///
+    /// Side effects: None. The wallet computes the request from its stored receivers and the
+    /// watch window on each call, so repeated calls return the same request until the stored
+    /// receivers or the watch window change. The application answers the request with
+    /// [`WalletWrite::store_pq_p2sh_receivers`].
+    ///
+    /// [ZIP 333]: https://zips.z.cash/zip-0333
+    #[cfg(feature = "transparent-inputs")]
+    fn pq_p2sh_receiver_request(
+        &self,
+        account_id: Self::AccountId,
+    ) -> Result<Option<PqReceiverRequest<Self::AccountId>>, Self::Error>;
 
     /// Returns a vector of [`TransactionDataRequest`] values that describe information needed by
     /// the wallet to complete its view of transaction history.
@@ -3537,6 +3695,9 @@ impl<AccountId> SentTransactionOutput<AccountId> {
     ///   outputs of the transaction.
     /// - If `recipient_address` is a transparent address, this is an index into the
     ///   transparent outputs of the transaction.
+    /// - If the output pays a post-quantum P2SH receiver, this is its index in the transaction's
+    ///   transparent outpoint numbering, which counts the legacy transparent outputs first and
+    ///   then the post-quantum outputs.
     pub fn output_index(&self) -> usize {
         self.output_index
     }
@@ -4153,11 +4314,21 @@ pub trait WalletWrite:
     /// at the index of the next unexposed external [ZIP 48] multisig address within the
     /// transparent gap limit.
     ///
+    /// With the `transparent-inputs` feature, for a request that requires a post-quantum P2SH
+    /// receiver, the address carries the receiver of the first unissued key index in the
+    /// account's issue window among the receivers stored with `store_pq_p2sh_receivers`, and
+    /// the returned diversifier index is that key index. The issue window is the [ZIP 333]
+    /// window computed over the key indices whose payments have [`SETTLEMENT_DEPTH`]
+    /// confirmations. The implementation records the key index as issued before it returns
+    /// the address, and returns an error if the window holds no such key index.
+    ///
     /// Returns `Ok(None)` if the account identifier does not correspond to a known
     /// account.
     ///
     /// [ZIP 316]: https://zips.z.cash/zip-0316
     /// [ZIP 48]: https://zips.z.cash/zip-0048
+    /// [ZIP 333]: https://zips.z.cash/zip-0333
+    /// [`SETTLEMENT_DEPTH`]: zcash_keys::keys::transparent::window::SETTLEMENT_DEPTH
     fn get_next_available_address(
         &mut self,
         account: <Self as WalletRead>::AccountId,
@@ -4452,24 +4623,44 @@ pub trait WalletWrite:
         reset_account_birthdays: HashSet<<Self as WalletRead>::AccountId>,
     ) -> Result<(), RewindError<<Self as WalletRead>::AccountId, <Self as WalletRead>::Error>>;
 
-    /// Reserves the next `n` available ephemeral addresses for the given account.
-    /// This cannot be undone, so as far as possible, errors associated with transaction
-    /// construction should have been reported before calling this method.
+    /// Reserves the next `n` available ephemeral addresses of the given account for a
+    /// transaction with the given `expiry`.
     ///
-    /// To ensure that sufficient information is stored on-chain to allow recovering
-    /// funds sent back to any of the used addresses, a "gap limit" of 20 addresses
-    /// should be observed as described in [BIP 44].
+    /// Callers should report errors of transaction construction before they call this method,
+    /// as far as possible.
     ///
-    /// Returns an error if there is insufficient space within the gap limit to allocate
-    /// the given number of addresses, or if the account identifier does not correspond
-    /// to a known account.
+    /// Preconditions: None.
     ///
-    /// [BIP 44]: https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki#user-content-Address_gap_limit
+    /// Inputs:
+    /// - `account_id`: the account.
+    /// - `n`: the number of addresses to reserve.
+    /// - `expiry`: the expiry of the transaction that will pay the addresses.
+    ///
+    /// Outputs: the reserved addresses with their metadata. Returns an error if the issue
+    /// window of the ephemeral scope holds fewer than `n` available indices, or if the account
+    /// is unknown. The issue window is the [ZIP 333] window computed over the key indices whose
+    /// payments have [`SETTLEMENT_DEPTH`] confirmations.
+    ///
+    /// Side effects: records each address as reserved. An implementation releases a
+    /// reservation, so that the address can be reserved again, once it has evidence that no
+    /// transaction that pays the address can be mined. That holds when no mined transaction
+    /// pays the address, the block at the [last minable height] of `expiry` has at least
+    /// [`SETTLEMENT_DEPTH`] confirmations, and every stored transaction that pays the address
+    /// has a non-zero expiry height E, the block at E has at least [`SETTLEMENT_DEPTH`]
+    /// confirmations, and the wallet observed the transaction unmined at a chain tip at or
+    /// above E (see [`WalletWrite::set_transaction_status`]). A reservation for a transaction
+    /// that never expires is never released. Implementations must apply the update
+    /// atomically: after an error, nothing is reserved.
+    ///
+    /// [ZIP 333]: https://zips.z.cash/zip-0333
+    /// [last minable height]: TransactionExpiry::last_minable_height
+    /// [`SETTLEMENT_DEPTH`]: zcash_keys::keys::transparent::window::SETTLEMENT_DEPTH
     #[cfg(feature = "transparent-inputs")]
     fn reserve_next_n_ephemeral_addresses(
         &mut self,
         _account_id: <Self as WalletRead>::AccountId,
         _n: usize,
+        _expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
         unimplemented!(
@@ -4477,10 +4668,12 @@ pub trait WalletWrite:
         )
     }
 
-    /// Reserves the next `n` available internal-scope (change) transparent addresses for
-    /// the given account, as described in [BIP 44] under the `change` path level. This
-    /// cannot be undone, so as far as possible, errors associated with transaction
-    /// construction should have been reported before calling this method.
+    /// Reserves the next `n` available internal-scope (change) transparent addresses of the
+    /// given account, as described in [BIP 44] under the `change` path level, for a
+    /// transaction with the given `expiry`.
+    ///
+    /// Callers should report errors of transaction construction before they call this method,
+    /// as far as possible.
     ///
     /// Internal-scope transparent addresses are used to receive transparent change, when the
     /// change strategy in use is configured with a [`TransparentChangePolicy`] that allows it:
@@ -4489,16 +4682,33 @@ pub trait WalletWrite:
     /// [`TransparentChangePolicy::TransparentChangeFromTransparentInputs`] for transactions
     /// having no shielded inputs.
     ///
-    /// To ensure that funds sent to internal-scope addresses are recoverable, implementations
-    /// of this method should observe a gap limit as described in [BIP 44]; change addresses
-    /// receive funds immediately upon reservation, so a smaller gap limit than the one used
-    /// for external addresses may be observed.
+    /// Preconditions: None.
     ///
-    /// Returns an error if there is insufficient space within the gap limit to allocate
-    /// the given number of addresses, or if the account identifier does not correspond
-    /// to a known account.
+    /// Inputs:
+    /// - `account_id`: the account.
+    /// - `n`: the number of addresses to reserve.
+    /// - `expiry`: the expiry of the transaction that will pay the addresses.
+    ///
+    /// Outputs: the reserved addresses with their metadata. Returns an error if the issue
+    /// window of the internal scope holds fewer than `n` available indices, or if the account
+    /// is unknown. The issue window is the [ZIP 333] window computed over the key indices whose
+    /// payments have [`SETTLEMENT_DEPTH`] confirmations.
+    ///
+    /// Side effects: records each address as reserved. An implementation releases a
+    /// reservation, so that the address can be reserved again, once it has evidence that no
+    /// transaction that pays the address can be mined. That holds when no mined transaction
+    /// pays the address, the block at the [last minable height] of `expiry` has at least
+    /// [`SETTLEMENT_DEPTH`] confirmations, and every stored transaction that pays the address
+    /// has a non-zero expiry height E, the block at E has at least [`SETTLEMENT_DEPTH`]
+    /// confirmations, and the wallet observed the transaction unmined at a chain tip at or
+    /// above E (see [`WalletWrite::set_transaction_status`]). A reservation for a transaction
+    /// that never expires is never released. Implementations must apply the update
+    /// atomically: after an error, nothing is reserved.
     ///
     /// [BIP 44]: https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki
+    /// [ZIP 333]: https://zips.z.cash/zip-0333
+    /// [last minable height]: TransactionExpiry::last_minable_height
+    /// [`SETTLEMENT_DEPTH`]: zcash_keys::keys::transparent::window::SETTLEMENT_DEPTH
     /// [`TransparentChangePolicy`]: crate::fees::TransparentChangePolicy
     /// [`TransparentChangePolicy::TransparentChangeAllowed`]: crate::fees::TransparentChangePolicy::TransparentChangeAllowed
     /// [`TransparentChangePolicy::TransparentChangeFromTransparentInputs`]: crate::fees::TransparentChangePolicy::TransparentChangeFromTransparentInputs
@@ -4507,6 +4717,7 @@ pub trait WalletWrite:
         &mut self,
         _account_id: <Self as WalletRead>::AccountId,
         _n: usize,
+        _expiry: TransactionExpiry,
     ) -> Result<Vec<(TransparentAddress, TransparentAddressMetadata)>, <Self as WalletRead>::Error>
     {
         unimplemented!(
@@ -4515,27 +4726,73 @@ pub trait WalletWrite:
         )
     }
 
-    /// Recognizes each of `addresses` as an internal-scope (change) transparent address of the
-    /// given account, and marks the recognized address as exposed at the current chain tip
-    /// height, so that it is not reserved for other change.
+    /// Stores post-quantum P2SH receivers of the given account in the external key scope.
     ///
-    /// An address is recognized if the wallet tracks it as an internal address of the account,
-    /// or if the account derives it within one gap limit of internal addresses after the last
-    /// one that the wallet tracks. In the second case, the wallet starts to track it and the
-    /// addresses before it. An address further away is not recognized, and nothing is recorded
-    /// for it.
+    /// The receiver at index `i` is [`pq_receiver`] of the key at
+    /// [`PqKeyOrigin::zip333`]`(network, account, External, i, scheme, mode)`.
+    /// The wallet cannot verify this relation from public data. All indices of an account use
+    /// the same mode, and the account's signer must retain the derivation parameters for restore.
     ///
-    /// Returns, for each address in order, its address index if it was recognized, and `None`
-    /// otherwise. Returns an error if more than one address is recognized, as a transaction has
-    /// at most one change output.
+    /// Preconditions: each receiver relates to its key index as stated above.
     ///
-    /// Implementations must apply the update atomically: if an error is returned, the wallet
-    /// is left unchanged.
+    /// Inputs:
+    /// - `account_id`: the account.
+    /// - `start`: the key index of the first receiver in `receivers`.
+    /// - `receivers`: the receivers at consecutive key indices from `start`.
+    ///
+    /// Outputs: `Ok(())`, or an error if the account is unknown, if `start` lies after the
+    /// first key index without a stored receiver, if a receiver differs from the one stored at
+    /// the same key index, if a receiver is already stored at another key index or for another
+    /// account, or if the key indices of `receivers` run past [`PqKeyIndex::MAX`].
+    ///
+    /// Side effects: stores each receiver that the wallet does not hold yet. The wallet ignores
+    /// a receiver equal to the one stored at its key index. Implementations must apply the
+    /// update atomically. If the implementation relies on an enclosing transaction for rollback,
+    /// the caller must propagate a provisioning error to roll back that transaction. Handling
+    /// the error and committing the transaction can commit receivers inserted before the failure.
+    ///
+    /// [`pq_receiver`]: zcash_keys::keys::transparent::pq::pq_receiver
+    /// [`PqKeyOrigin::zip333`]: zcash_keys::keys::transparent::pq::PqKeyOrigin::zip333
+    /// [ZIP 333]: https://zips.z.cash/zip-0333#key-origin
+    #[cfg(feature = "transparent-inputs")]
+    fn store_pq_p2sh_receivers(
+        &mut self,
+        account_id: <Self as WalletRead>::AccountId,
+        start: PqKeyIndex,
+        receivers: &[PqP2shReceiver],
+    ) -> Result<(), <Self as WalletRead>::Error>;
+
+    /// Reserves the change address of a transaction among `addresses`, if one of them is an
+    /// internal-scope (change) transparent address of the given account, so that the wallet
+    /// does not reserve that address for other change.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs:
+    /// - `account_id`: the account.
+    /// - `addresses`: the transparent output addresses of the transaction.
+    /// - `expiry`: the expiry of the transaction.
+    ///
+    /// Outputs: for each address in order, its address index if it was recognized, and `None`
+    /// otherwise. An address is recognized if the wallet tracks it as an internal address of
+    /// the account, or if the account derives it within one gap limit of internal addresses
+    /// after the last one that the wallet tracks. Returns an error if more than one address is
+    /// recognized, as a transaction has at most one change output.
+    ///
+    /// Side effects: for a recognized address that the wallet does not track, the wallet starts
+    /// to track it and the addresses before it; nothing is recorded for an address that is not
+    /// recognized. Marks the recognized address as exposed at the current chain tip height and
+    /// reserves it under the release rule of
+    /// [`WalletWrite::reserve_next_n_internal_addresses`]. If the address is already reserved
+    /// and not released, an implementation must not release it earlier than either reservation
+    /// allows. Implementations must apply the update atomically: if an error is returned, the
+    /// wallet is left unchanged.
     #[cfg(feature = "zip-48")]
     fn expose_internal_addresses(
         &mut self,
         account_id: <Self as WalletRead>::AccountId,
         addresses: &[TransparentAddress],
+        expiry: TransactionExpiry,
     ) -> Result<Vec<Option<NonHardenedChildIndex>>, <Self as WalletRead>::Error>;
 
     /// Updates the wallet backend with respect to the status of a specific transaction, from the
@@ -4566,7 +4823,7 @@ pub trait WalletWrite:
     #[cfg(feature = "transparent-inputs")]
     fn schedule_next_check(
         &mut self,
-        _address: &TransparentAddress,
+        _address: &TransparentReceiver,
         _offset_seconds: u32,
     ) -> Result<Option<SystemTime>, <Self as WalletRead>::Error> {
         unimplemented!(
@@ -4583,7 +4840,8 @@ pub trait WalletWrite:
     /// metadata accounts for the earlier disclosures.
     ///
     /// If the wallet already tracks an earlier exposure for an address, the earlier height is
-    /// retained.
+    /// retained. An implementation never releases a reservation of an address passed to this
+    /// method; see [`WalletWrite::reserve_next_n_internal_addresses`].
     ///
     /// The operation is atomic: if any address in `exposures` is not known to the wallet,
     /// implementations must roll back all updates performed during the call and return an
@@ -4592,7 +4850,7 @@ pub trait WalletWrite:
     #[cfg(feature = "transparent-inputs")]
     fn mark_transparent_addresses_exposed(
         &mut self,
-        _exposures: &[(TransparentAddress, BlockHeight)],
+        _exposures: &[(TransparentReceiver, BlockHeight)],
     ) -> Result<(), <Self as WalletRead>::Error> {
         unimplemented!(
             "WalletWrite::mark_transparent_addresses_exposed must be overridden for wallets to use the `transparent-inputs` feature"

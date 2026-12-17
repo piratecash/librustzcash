@@ -39,17 +39,17 @@ categories = ["cryptography::cryptocurrencies"]
 eip681 = { version = "0.1.0", path = "components/eip681" }
 equihash = { version = "0.3", path = "components/equihash", default-features = false }
 f4jumble = { version = "0.1.2", path = "components/f4jumble", default-features = false }
-zcash_address = { version = "=0.15.0-pre.0", path = "components/zcash_address", default-features = false }
+zcash_address = { version = "0.15", path = "components/zcash_address", default-features = false }
 zcash_client_backend = { version = "0.25", path = "zcash_client_backend", default-features = false }
-zcash_encoding = { version = "0.6.0-pre.0", path = "components/zcash_encoding", default-features = false }
-zcash_keys = { version = "=0.18.0-pre.0", path = "zcash_keys", default-features = false  }
+zcash_encoding = { version = "0.6.0", path = "components/zcash_encoding", default-features = false }
+zcash_keys = { version = "0.18", path = "zcash_keys", default-features = false  }
 zcash_pool_migration = { version = "0.2", path = "zcash_pool_migration" }
-zcash_protocol = { version = "0.12.0-pre.1", path = "components/zcash_protocol", default-features = false }
+zcash_protocol = { version = "0.12.0", path = "components/zcash_protocol", default-features = false }
 zip321 = { version = "0.10", path = "components/zip321" }
 
 zcash_note_encryption = "0.5.1"
-zcash_primitives = { version = "=0.32.0-pre.0", path = "zcash_primitives", default-features = false }
-zcash_proofs = { version = "=0.32.0-pre.0", path = "zcash_proofs", default-features = false }
+zcash_primitives = { version = "0.32", path = "zcash_primitives", default-features = false }
+zcash_proofs = { version = "0.32", path = "zcash_proofs", default-features = false }
 
 pczt = { version = "0.10", path = "pczt", default-features = false }
 
@@ -70,18 +70,18 @@ blake2s_simd = { version = "1", default-features = false }
 bls12_381 = "0.9"
 jubjub = "0.11"
 redjubjub = { version = "0.9", default-features = false }
-sapling = { package = "sapling-crypto", version = "=0.10.0-pre.0", default-features = false }
+sapling = { package = "sapling-crypto", version = "0.10", default-features = false }
 
 # - Orchard
-orchard = { git = "https://github.com/zcash-shielded-assets/orchard.git", rev = "9ffda1b912ab6070debd49304ccf660f3f373628", default-features = false }
+orchard = { git = "https://github.com/zcash-shielded-assets/orchard.git", rev = "be62b6ecae2a239bdb18be88e76143ff79e9d79e", default-features = false }
 pasta_curves = "0.6"
 
 # - Transparent
 bip32 = { version = "0.6", default-features = false, features = ["alloc"] }
 ripemd = { version = "0.1", default-features = false }
 secp256k1 = { version = "0.33", default-features = false, features = ["alloc"] }
-transparent = { package = "zcash_transparent", version = "=0.13.0-pre.0", path = "zcash_transparent", default-features = false }
-zcash_script = { version = "=0.7.0-pre.0", default-features = false }
+transparent = { package = "zcash_transparent", version = "0.13", path = "zcash_transparent", default-features = false }
+zcash_script = { version = "0.7", default-features = false }
 zeroize = { version = "1.7", default-features = false }
 
 # Boilerplate & missing stdlib
@@ -237,7 +237,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 # Pin the published ZSA integration family. Orchard is selected via the
 # workspace dependency above.
 zcash_note_encryption = { git = "https://github.com/zcash-shielded-assets/zcash_note_encryption.git", rev = "54d2360c3b16561d7c00167dc0af7358251469c9" }
-sapling = { package = "sapling-crypto", git = "https://github.com/zcash-shielded-assets/sapling-crypto.git", rev = "595a9aea7804951ada3a433e829e58661def9347" }
+sapling = { package = "sapling-crypto", git = "https://github.com/zcash-shielded-assets/sapling-crypto.git", rev = "887244d1328b36704629fff1d7f7e4a0d75cad91" }
 zcash_spec = { git = "https://github.com/zcash-shielded-assets/zcash_spec", rev = "d5e84264d2ad0646b587a837f4e2424ca64d3a05" }
 halo2_gadgets = { git = "https://github.com/zcash-shielded-assets/halo2.git", rev = "0e3f1ea9dcba44fa4cd213b3f06b2aee3fc6e90e" }
 halo2_proofs = { git = "https://github.com/zcash-shielded-assets/halo2.git", rev = "0e3f1ea9dcba44fa4cd213b3f06b2aee3fc6e90e" }

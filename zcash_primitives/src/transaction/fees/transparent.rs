@@ -7,7 +7,11 @@ use transparent::bundle::{Authorized, OutPoint, TxOut, pq};
 use zcash_protocol::value::Zatoshis;
 
 use crate::transaction::{
-    components::transparent::script_serialized_size, fees::zip317::P2PKH_STANDARD_INPUT_SIZE,
+    TxVersion,
+    components::transparent::script_serialized_size,
+    fees::zip317::{
+        MAX_TRANSPARENT_INPUT_SIZE, P2PKH_STANDARD_INPUT_SIZE, V7_P2PKH_STANDARD_INPUT_SIZE,
+    },
     zip248::V7_SIGHASH_V0_INFO_WIRE,
 };
 
@@ -19,26 +23,100 @@ use {
     zcash_script::{pattern::push_script, pv, script, script::Evaluable as _, solver},
 };
 
+/// The smallest value of a PQ output that is not dust under the relay policy of [ZIP 273].
+///
+/// This is not a consensus rule.
+///
+/// [ZIP 273]: https://zips.z.cash/zip-0273#relay-policy
+pub const PQ_OUTPUT_DUST_THRESHOLD: Zatoshis = Zatoshis::const_from_u64(57);
+
 /// The size of a transparent input, or the outpoint corresponding to the input
 /// if the size of the script required to spend that input is unknown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InputSize {
-    /// The txin size is known.
-    Known(usize),
+    /// The serialized size of a legacy transparent input, in bytes.
+    Legacy(usize),
+    /// The serialized size of a post-quantum transparent input, in bytes.
+    Pq(usize),
     /// The size of the script required to spend this input (and therefore the txin size)
     /// is unknown.
     Unknown(OutPoint),
 }
 
 impl InputSize {
-    /// An `InputSize` corresponding to the upper bound on the size of a P2PKH input used by ZIP 317.
-    pub const STANDARD_P2PKH: InputSize = InputSize::Known(P2PKH_STANDARD_INPUT_SIZE);
+    /// The [ZIP 317] standard size of a P2PKH input in a transaction of version 6 or earlier.
+    ///
+    /// [`standard_p2pkh_input_size`] gives the standard size for any version.
+    ///
+    /// [ZIP 317]: https://zips.z.cash/zip-0317
+    pub const STANDARD_P2PKH: InputSize = InputSize::Legacy(P2PKH_STANDARD_INPUT_SIZE);
+}
+
+/// Returns the size of the sighash information that each signature carries in a transaction
+/// of the given version: the authorization of a legacy transparent input, or a Sapling,
+/// Orchard or Ironwood signature.
+///
+/// Preconditions: None.
+///
+/// Inputs:
+/// - `version`: the version of the transaction that contains the signature.
+///
+/// Outputs: the size in bytes. A v7 signature carries the variant-0 sighash information of
+/// [ZIP 248]; a signature in an earlier version carries none.
+///
+/// Side effects: None.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
+pub fn sighash_info_size(version: TxVersion) -> usize {
+    match version {
+        TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 | TxVersion::V5 | TxVersion::V6 => 0,
+        TxVersion::V7 => SIGHASH_INFO_SIZE,
+    }
+}
+
+/// Returns the [ZIP 317] standard size of a P2PKH input in a transaction of the given version.
+///
+/// Preconditions: None.
+///
+/// Inputs:
+/// - `version`: the version of the transaction that contains the input.
+///
+/// Outputs: the size in bytes: [`P2PKH_STANDARD_INPUT_SIZE`] for version 6 or earlier, and
+/// [`V7_P2PKH_STANDARD_INPUT_SIZE`] for v7. Each size is at least the size of any P2PKH input
+/// with a compressed public key in that version.
+///
+/// Side effects: None.
+///
+/// [ZIP 317]: https://zips.z.cash/zip-0317
+pub fn standard_p2pkh_input_size(version: TxVersion) -> usize {
+    match version {
+        TxVersion::Sprout(_) | TxVersion::V3 | TxVersion::V4 | TxVersion::V5 | TxVersion::V6 => {
+            P2PKH_STANDARD_INPUT_SIZE
+        }
+        TxVersion::V7 => V7_P2PKH_STANDARD_INPUT_SIZE,
+    }
+}
+
+/// Returns the consensus upper bound on the size of a legacy transparent input in a
+/// transaction of the given version.
+///
+/// Preconditions: None.
+///
+/// Inputs:
+/// - `version`: the version of the transaction that contains the input.
+///
+/// Outputs: the size in bytes: [`MAX_TRANSPARENT_INPUT_SIZE`] plus the
+/// [`sighash_info_size`] of `version`.
+///
+/// Side effects: None.
+pub fn max_legacy_input_size(version: TxVersion) -> usize {
+    MAX_TRANSPARENT_INPUT_SIZE + sighash_info_size(version)
 }
 
 impl From<&pq::Input<Authorized>> for InputSize {
     /// Counts the outpoint, sequence, variant-0 sighash info, and length-prefixed script.
     fn from(input: &pq::Input<Authorized>) -> Self {
-        Self::Known(FIXED_PQ_INPUT_BYTES + script_serialized_size(input.script_sig()))
+        Self::Pq(FIXED_PQ_INPUT_BYTES + script_serialized_size(input.script_sig()))
     }
 }
 
@@ -119,10 +197,21 @@ pub trait InputView: core::fmt::Debug {
     /// The value of the previous output being spent.
     fn value(&self) -> Zatoshis;
 
-    /// The size of this transparent input in a transaction, as used in [ZIP 317].
+    /// Returns an upper bound on the serialized size of this input, as used in [ZIP 317].
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs:
+    /// - `version`: the version of the transaction that spends this input. A post-quantum
+    ///   input occurs only in a v7 transaction, so its size does not depend on `version`.
+    ///
+    /// Outputs: [`InputSize::Legacy`] or [`InputSize::Pq`] with the bound in bytes, or
+    /// [`InputSize::Unknown`] with the outpoint if the implementation cannot bound the size.
+    ///
+    /// Side effects: None.
     ///
     /// [ZIP 317]: https://zips.z.cash/zip-0317#rationale-for-the-chosen-parameters
-    fn serialized_size(&self) -> InputSize;
+    fn serialized_size(&self, version: TxVersion) -> InputSize;
 }
 
 #[cfg(feature = "transparent-inputs")]
@@ -135,29 +224,27 @@ impl InputView for TransparentInputInfo<Zatoshis> {
         self.coin().value()
     }
 
-    fn serialized_size(&self) -> InputSize {
-        // For P2PKH inputs, return the ZIP 317 standard size (150 bytes) rather than the
-        // exact serialized size (which is one byte smaller). The proposal layer accounts
-        // for fees using the standard size; the builder must agree, otherwise a
-        // shielding transaction with enough P2PKH inputs to cross a
-        // `ceildiv(t_in_total_size, 150)` boundary will fail with `ChangeRequired`.
+    fn serialized_size(&self, version: TxVersion) -> InputSize {
+        // For P2PKH inputs, return the ZIP 317 standard size rather than the exact
+        // serialized size, which can be smaller. The proposal layer accounts for fees using
+        // the standard size; the builder must agree, otherwise a shielding transaction with
+        // enough P2PKH inputs to cross an input-action boundary fails with `ChangeRequired`.
         //
         // A coin paying to the uncompressed encoding of its key pushes 32 more bytes of
         // pubkey in its `script_sig`; the standard size is then a floor rather than the
         // answer.
         match self.spend_info() {
             SpendInfo::P2pkh { .. } => {
-                self.p2pkh_pubkey_encoding()
-                    .map_or(InputSize::STANDARD_P2PKH, |pubkey| {
-                        InputSize::Known(
-                            p2pkh_input_serialized_len(pubkey.len()).max(P2PKH_STANDARD_INPUT_SIZE),
-                        )
-                    })
+                let standard = standard_p2pkh_input_size(version);
+                InputSize::Legacy(self.p2pkh_pubkey_encoding().map_or(standard, |pubkey| {
+                    (p2pkh_input_serialized_len(pubkey.len()) + sighash_info_size(version))
+                        .max(standard)
+                }))
             }
-            SpendInfo::P2sh { redeem_script } => p2sh_input_serialized_len(redeem_script).map_or(
-                InputSize::Unknown(self.outpoint().clone()),
-                InputSize::Known,
-            ),
+            SpendInfo::P2sh { redeem_script } => p2sh_input_serialized_len(redeem_script)
+                .map_or(InputSize::Unknown(self.outpoint().clone()), |size| {
+                    InputSize::Legacy(size + sighash_info_size(version))
+                }),
         }
     }
 }
@@ -172,13 +259,13 @@ impl InputView for PqInputInfo<Zatoshis> {
         self.coin().value()
     }
 
-    fn serialized_size(&self) -> InputSize {
+    fn serialized_size(&self, _version: TxVersion) -> InputSize {
         match self.single_key_body().map(|body| body.scheme()) {
             Some(pq::Scheme::BONSAI) => {
                 let script_len = BONSAI_SIGNATURE_PUSH_BYTES
                     + SINGLE_KEY_BODY_PUSH_OVERHEAD
                     + self.body().0.len();
-                InputSize::Known(
+                InputSize::Pq(
                     FIXED_PQ_INPUT_BYTES + CompactSize::serialized_size(script_len) + script_len,
                 )
             }
@@ -194,7 +281,7 @@ impl InputView for Infallible {
     fn value(&self) -> Zatoshis {
         unreachable!()
     }
-    fn serialized_size(&self) -> InputSize {
+    fn serialized_size(&self, _version: TxVersion) -> InputSize {
         unreachable!()
     }
 }
@@ -229,6 +316,17 @@ impl OutputView for pq::Output<Zatoshis> {
     }
 }
 
+/// Reference values for testing ZIP 317 fees for a single-key Bonsai input.
+#[cfg(any(test, feature = "test-dependencies"))]
+pub mod testing {
+    /// The size in bytes of the single-key input in the ZIP 273 worked example.
+    pub const SINGLE_KEY_INPUT_BYTES: usize = 7_903;
+    /// The logical actions of that input before NU8, with 150 bytes per action.
+    pub const PRE_NU8_SINGLE_KEY_INPUT_ACTIONS: u64 = 53;
+    /// The logical actions of that input from NU8, with 800 bytes per action.
+    pub const NU8_SINGLE_KEY_INPUT_ACTIONS: u64 = 10;
+}
+
 #[cfg(all(test, feature = "transparent-inputs"))]
 pub(crate) mod pq_tests {
     use alloc::{vec, vec::Vec};
@@ -242,7 +340,7 @@ pub(crate) mod pq_tests {
         util::hash160,
     };
     use zcash_protocol::{
-        consensus::{BlockHeight, MAIN_NETWORK},
+        consensus::{BlockHeight, MAIN_NETWORK, NetworkUpgrade, Parameters as _, TEST_NETWORK},
         value::Zatoshis,
     };
     use zcash_script::{
@@ -252,15 +350,21 @@ pub(crate) mod pq_tests {
     };
     use zpq_blake2_160::{KeyMode, SIGNATURE_BYTES, SigningKey, params::N};
 
-    use super::{InputSize, InputView, OutputView};
-    use crate::transaction::fees::{FeeRule as _, zip317};
+    use super::{
+        InputSize, InputView, OutputView,
+        testing::{
+            NU8_SINGLE_KEY_INPUT_ACTIONS, PRE_NU8_SINGLE_KEY_INPUT_ACTIONS, SINGLE_KEY_INPUT_BYTES,
+        },
+    };
+    use crate::transaction::{
+        TxVersion,
+        fees::{FeeRule as _, zip317},
+    };
 
-    /// ZIP 273's single-key input byte count.
-    const SINGLE_KEY_INPUT_BYTES: usize = 7_903;
-    /// ZIP 273's count of ZIP 317 logical actions for one single-key input.
-    pub(crate) const SINGLE_KEY_INPUT_ACTIONS: usize = 53;
-    /// The height used by fee fixtures, before the ZIP 2009 fee reduction.
+    /// The height used by fee fixtures, before the ZIP 2009 fee reduction and before NU8.
     const TARGET_HEIGHT: BlockHeight = BlockHeight::from_u32(1);
+    /// The version of the transactions that spend fixture inputs; PQ inputs require v7.
+    const VERSION: TxVersion = TxVersion::V7;
     /// The value of fixture coins and outputs.
     const VALUE: Zatoshis = Zatoshis::const_from_u64(1_000_000);
 
@@ -299,24 +403,53 @@ pub(crate) mod pq_tests {
     }
 
     #[test]
-    fn pq_single_key_zip273_worked_example() {
+    fn pq_single_key_input_costs_zip273_actions_before_nu8() {
         let input = input(single_key_body());
         assert_eq!(input.value(), VALUE);
         assert_eq!(InputView::outpoint(&input), input.outpoint());
         assert_eq!(
-            input.serialized_size(),
-            InputSize::Known(SINGLE_KEY_INPUT_BYTES)
+            input.serialized_size(VERSION),
+            InputSize::Pq(SINGLE_KEY_INPUT_BYTES)
         );
         assert_eq!(
-            fee([input.serialized_size()], []),
-            (zip317::marginal_fee(&MAIN_NETWORK, TARGET_HEIGHT) * SINGLE_KEY_INPUT_ACTIONS)
+            fee([input.serialized_size(VERSION)], []),
+            (zip317::marginal_fee(&MAIN_NETWORK, TARGET_HEIGHT) * PRE_NU8_SINGLE_KEY_INPUT_ACTIONS)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn pq_single_key_input_costs_revision_3_actions_from_nu8() {
+        let input = input(single_key_body());
+        let nu8 = TEST_NETWORK.activation_height(NetworkUpgrade::Nu8).unwrap();
+        let fee_at = |height| {
+            zip317::FeeRule::standard()
+                .fee_required(
+                    &TEST_NETWORK,
+                    height,
+                    [input.serialized_size(VERSION)],
+                    [],
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            fee_at(nu8),
+            (zip317::marginal_fee(&TEST_NETWORK, nu8) * NU8_SINGLE_KEY_INPUT_ACTIONS).unwrap()
+        );
+        assert_eq!(
+            fee_at(nu8 - 1),
+            (zip317::marginal_fee(&TEST_NETWORK, nu8 - 1) * PRE_NU8_SINGLE_KEY_INPUT_ACTIONS)
                 .unwrap()
         );
     }
 
     #[test]
     fn pq_single_key_unsigned_size_matches_signed_input() {
-        let key = SigningKey::from_seed(KeyMode::Regular, [1; 2 * N], [2; N]);
+        let key = SigningKey::from_seed(KeyMode::Regular, &mut [1; 2 * N], [2; N]);
         let mut body = Vec::from(&LargeValue::PushdataBytelength(
             key.public_key().to_vec().try_into().unwrap(),
         ));
@@ -339,7 +472,7 @@ pub(crate) mod pq_tests {
             u32::MAX,
         )
         .unwrap();
-        assert_eq!(input.serialized_size(), InputSize::from(&signed));
+        assert_eq!(input.serialized_size(VERSION), InputSize::from(&signed));
     }
 
     #[test]
@@ -352,7 +485,7 @@ pub(crate) mod pq_tests {
             trailing_opcode,
         ] {
             let input = input(body);
-            let size = input.serialized_size();
+            let size = input.serialized_size(VERSION);
             assert_eq!(size, InputSize::Unknown(input.outpoint().clone()));
             assert_eq!(
                 zip317::FeeRule::standard().fee_required(
@@ -401,17 +534,20 @@ pub(crate) mod pq_tests {
         let pq_input = input(single_key_body());
         let pq_output = pq_input.coin();
 
-        assert_eq!(legacy_input.serialized_size(), InputSize::STANDARD_P2PKH);
+        assert_eq!(
+            legacy_input.serialized_size(VERSION),
+            InputSize::Legacy(zip317::V7_P2PKH_STANDARD_INPUT_SIZE)
+        );
         assert_eq!(
             legacy_output.serialized_size(),
             zip317::P2PKH_STANDARD_OUTPUT_SIZE
         );
-        // Inputs: 2 * 150 + 7903 = 8203 bytes, or 55 actions.
+        // Inputs: 2 * 151 + 7903 = 8205 bytes, or 55 actions.
         let inputs = || {
             [
-                legacy_input.serialized_size(),
-                legacy_input.serialized_size(),
-                pq_input.serialized_size(),
+                legacy_input.serialized_size(VERSION),
+                legacy_input.serialized_size(VERSION),
+                pq_input.serialized_size(VERSION),
             ]
         };
         // Outputs: 34 + 42 = 76 bytes, or 3 actions. Inputs dominate.
@@ -449,13 +585,14 @@ mod tests {
     use zcash_protocol::value::Zatoshis;
     use zcash_script::{
         pattern::check_multisig,
-        script::{Component, FromChain},
+        script::{Component, Evaluable as _, FromChain},
     };
 
     use super::{
-        InputSize, InputView, MAX_SIG_SIZE, P2PKH_STANDARD_INPUT_SIZE, PREVOUT_SIZE, SEQUENCE_SIZE,
-        p2pkh_input_serialized_len, p2sh_input_serialized_len,
+        InputSize, InputView as _, MAX_SIG_SIZE, P2PKH_STANDARD_INPUT_SIZE, PREVOUT_SIZE,
+        SEQUENCE_SIZE, p2pkh_input_serialized_len, p2sh_input_serialized_len,
     };
+    use crate::transaction::TxVersion;
 
     /// The parts of a serialized input whose size does not depend on the script: the
     /// outpoint and the sequence number.
@@ -503,6 +640,28 @@ mod tests {
             p2sh_input_serialized_len(&redeem_script),
             Some(FIXED_INPUT_LEN + COMPACT_SIZE_ONE_BYTE_LEN + script_sig_len)
         );
+        let legacy_size = p2sh_input_serialized_len(&redeem_script).unwrap();
+        let p2sh = TransparentInputInfo::from_parts(
+            OutPoint::fake(),
+            TxOut::new(
+                Zatoshis::const_from_u64(100_000),
+                TransparentAddress::ScriptHash(transparent::util::hash160::hash(
+                    &redeem_script.to_bytes(),
+                ))
+                .script()
+                .into(),
+            ),
+            SpendInfo::P2sh { redeem_script },
+        )
+        .unwrap();
+        assert_eq!(
+            p2sh.serialized_size(TxVersion::V6),
+            super::InputSize::Legacy(legacy_size)
+        );
+        assert_eq!(
+            p2sh.serialized_size(TxVersion::V7),
+            super::InputSize::Legacy(legacy_size + super::SIGHASH_INFO_SIZE)
+        );
     }
 
     #[test]
@@ -548,13 +707,28 @@ mod tests {
 
         // A compressed-key coin is priced at the ZIP 317 standard size, which rounds its
         // exact size up by one byte.
-        assert_eq!(compressed.serialized_size(), InputSize::STANDARD_P2PKH);
+        assert_eq!(
+            compressed.serialized_size(TxVersion::V6),
+            InputSize::STANDARD_P2PKH
+        );
+        assert_eq!(
+            compressed.serialized_size(TxVersion::V7),
+            InputSize::Legacy(super::V7_P2PKH_STANDARD_INPUT_SIZE)
+        );
         assert_eq!(
             p2pkh_input_serialized_len(PUBLIC_KEY_SIZE),
             P2PKH_STANDARD_INPUT_SIZE - 1
         );
         // An uncompressed-key coin pushes 32 more bytes of pubkey, so it is priced at
         // its exact size, above the standard one.
-        assert_eq!(uncompressed.serialized_size(), InputSize::Known(181));
+        assert_eq!(
+            uncompressed.serialized_size(TxVersion::V6),
+            InputSize::Legacy(181)
+        );
+        // A v7 signature also carries its sighash information.
+        assert_eq!(
+            uncompressed.serialized_size(TxVersion::V7),
+            InputSize::Legacy(181 + super::SIGHASH_INFO_SIZE)
+        );
     }
 }

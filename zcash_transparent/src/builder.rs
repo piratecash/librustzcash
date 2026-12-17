@@ -1,5 +1,6 @@
 //! Types and functions for building transparent transaction components.
 
+use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::{convert::Infallible, fmt};
@@ -18,12 +19,17 @@ use crate::{
 
 #[cfg(feature = "transparent-inputs")]
 use {
-    crate::sighash::{SignableInput, SignablePqInput},
     crate::{
         address::Script,
-        sighash::{SIGHASH_ALL, SighashType},
+        sighash::{SIGHASH_ALL, SighashType, SignableInput, SignablePqInput},
     },
-    zcash_script::{pattern::push_script, pv, script::Evaluable, solver},
+    zcash_script::{
+        pattern::push_script,
+        pq::{MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, MAX_INPUT_SCRIPT_BYTES},
+        pv,
+        script::Evaluable,
+        solver,
+    },
 };
 
 #[cfg(not(feature = "transparent-inputs"))]
@@ -37,15 +43,18 @@ pub use pq::{PqInputError, PqInputInfo, SingleKeyBody};
 #[derive(Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Error {
-    /// The provided script contains unsupported opcodes.
+    /// The builder does not support the script or signature scheme.
+    /// Direct PQ signing requires a Bonsai coin with a single-key body.
     UnsupportedScript,
     InvalidAddress,
     InvalidAmount,
     /// A bundle could not be built because a required signing key was missing, or
     /// insufficient keys were provided to meet a multisig threshold.
     MissingSigningKey,
-    /// Staged signing does not support PQ inputs, and PCZT does not support PQ data.
+    /// Staged signing and transactions before V7 do not support PQ inputs.
     UnsupportedPq,
+    /// A PQ coin uses a signature scheme that PCZT v3 cannot represent.
+    UnsupportedPcztPqScheme(pq_bundle::Scheme),
     /// The number of transaction inputs does not match the number of signing records.
     InputCountMismatch,
     /// A transaction input does not spend the outpoint in its signing record.
@@ -88,11 +97,14 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Error::UnsupportedScript => write!(f, "Script contains unsupported opcodes"),
+            Error::UnsupportedScript => write!(f, "Unsupported script or signature scheme"),
             Error::InvalidAddress => write!(f, "Invalid address"),
             Error::InvalidAmount => write!(f, "Invalid amount"),
             Error::MissingSigningKey => write!(f, "Missing signing key"),
             Error::UnsupportedPq => write!(f, "PQ data is unsupported by this operation"),
+            Error::UnsupportedPcztPqScheme(scheme) => {
+                write!(f, "PCZT does not support PQ scheme {}", scheme.to_byte())
+            }
             Error::InputCountMismatch => write!(
                 f,
                 "The number of inputs does not match the number of signing records"
@@ -140,7 +152,6 @@ const PUSHDATA2_HEADER_BYTES: usize = 3;
 // single-key body, cannot fail.
 #[cfg(feature = "transparent-inputs")]
 const _: () = {
-    use zcash_script::pq::{MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, MAX_INPUT_SCRIPT_BYTES};
     assert!(bonsai::SIGNATURE_BYTES <= MAX_ARGUMENT_BYTES);
     assert!(bonsai::SINGLE_KEY_BODY_BYTES <= MAX_BODY_BYTES);
     assert!(
@@ -228,6 +239,22 @@ pub trait PqSigner {
     ///
     /// [ZIP 274]: https://zips.z.cash/zip-0274
     fn sign(&self, requests: &[PqSigningRequest]) -> Result<PqSigningOutcome, Self::Error>;
+}
+
+impl<S: PqSigner + ?Sized> PqSigner for &S {
+    type Error = S::Error;
+
+    fn sign(&self, requests: &[PqSigningRequest]) -> Result<PqSigningOutcome, Self::Error> {
+        (**self).sign(requests)
+    }
+}
+
+impl<S: PqSigner + ?Sized> PqSigner for Box<S> {
+    type Error = S::Error;
+
+    fn sign(&self, requests: &[PqSigningRequest]) -> Result<PqSigningOutcome, Self::Error> {
+        (**self).sign(requests)
+    }
 }
 
 /// Returns whether `signature` is a valid signature of the signature digest of `request`
@@ -599,12 +626,26 @@ impl<V: fmt::Debug> TransparentBuilder<V> {
 }
 
 impl<V: Copy> TransparentBuilder<V> {
-    /// Builds a bundle containing the given inputs and outputs, for inclusion in a PCZT.
+    /// Builds the legacy and PQ input and output lists for inclusion in a PCZT.
     ///
-    /// Returns [`Error::UnsupportedPq`] if either PQ list is nonempty.
+    /// Preserves insertion order within each independent list. Returns `None` if all
+    /// four lists are empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnsupportedPcztPqScheme`] if a PQ input or a PQ output has a
+    /// signature scheme other than Bonsai.
     pub fn build_for_pczt(self) -> Result<Option<pczt::Bundle<V>>, Error> {
-        if self.has_pq() {
-            return Err(Error::UnsupportedPq);
+        #[cfg(feature = "transparent-inputs")]
+        for input in &self.pq_inputs {
+            if input.coin().scheme() != pq_bundle::Scheme::BONSAI {
+                return Err(Error::UnsupportedPcztPqScheme(input.coin().scheme()));
+            }
+        }
+        for output in &self.pq_vout {
+            if output.scheme() != pq_bundle::Scheme::BONSAI {
+                return Err(Error::UnsupportedPcztPqScheme(output.scheme()));
+            }
         }
 
         #[cfg(feature = "transparent-inputs")]
@@ -639,7 +680,35 @@ impl<V: Copy> TransparentBuilder<V> {
         #[cfg(not(feature = "transparent-inputs"))]
         let inputs = vec![];
 
-        if inputs.is_empty() && self.vout.is_empty() {
+        #[cfg(feature = "transparent-inputs")]
+        let pq_inputs = self
+            .pq_inputs
+            .into_iter()
+            .map(|i| pczt::PqInput {
+                prevout_txid: *i.outpoint().hash(),
+                prevout_index: i.outpoint().n(),
+                sequence: None,
+                required_time_lock_time: None,
+                required_height_lock_time: None,
+                input_script: None,
+                value: i.coin().value(),
+                format: pq_bundle::Format::V0,
+                scheme: i.coin().scheme(),
+                commitment: *i.coin().commitment(),
+                body: Some(i.body().0.clone()),
+                partial_signatures: BTreeMap::new(),
+                key_origins: BTreeMap::new(),
+                proprietary: BTreeMap::new(),
+            })
+            .collect::<Vec<_>>();
+        #[cfg(not(feature = "transparent-inputs"))]
+        let pq_inputs = vec![];
+
+        if inputs.is_empty()
+            && self.vout.is_empty()
+            && pq_inputs.is_empty()
+            && self.pq_vout.is_empty()
+        {
             Ok(None)
         } else {
             let outputs = self
@@ -658,7 +727,27 @@ impl<V: Copy> TransparentBuilder<V> {
                 })
                 .collect();
 
-            Ok(Some(pczt::Bundle { inputs, outputs }))
+            let pq_outputs = self
+                .pq_vout
+                .into_iter()
+                .map(|o| pczt::PqOutput {
+                    value: o.value(),
+                    format: pq_bundle::Format::V0,
+                    scheme: o.scheme(),
+                    commitment: *o.commitment(),
+                    body: None,
+                    key_origins: BTreeMap::new(),
+                    user_address: None,
+                    proprietary: BTreeMap::new(),
+                })
+                .collect();
+
+            Ok(Some(pczt::Bundle {
+                inputs,
+                outputs,
+                pq_inputs,
+                pq_outputs,
+            }))
         }
     }
 }
@@ -788,7 +877,7 @@ impl<V: Copy + fmt::Debug> Bundle<Unauthorized<V>, V> {
     ) -> Result<Bundle<Authorized, V>, Error>
     where
         F: Fn(SignableTransparentInput<V>) -> [u8; 32],
-        S: PqSigner,
+        S: PqSigner + ?Sized,
         Error: From<S::Error>,
     {
         self.try_apply_signatures(|input| Ok(calculate_sighash(input)), signing_set, pq_signer)
@@ -834,7 +923,7 @@ impl<V: Copy + fmt::Debug> Bundle<Unauthorized<V>, V> {
     ) -> Result<Bundle<Authorized, V>, E>
     where
         F: Fn(SignableTransparentInput<V>) -> Result<[u8; 32], E>,
-        S: PqSigner,
+        S: PqSigner + ?Sized,
         E: From<Error> + From<S::Error>,
     {
         self.check_legacy_signing_inputs()?;
@@ -1202,7 +1291,13 @@ impl<V: fmt::Debug> TransparentSignatureContext<V> {
 
 #[cfg(test)]
 mod pq_tests {
-    use super::{Error, NoPqKeys, TransparentBuilder, TransparentSigningSet, Unauthorized};
+    use alloc::boxed::Box;
+    use core::convert::Infallible;
+
+    use super::{
+        Error, NoPqKeys, PqSigner, PqSigningOutcome, PqSigningRequest, TransparentBuilder,
+        TransparentSigningSet, Unauthorized,
+    };
     use crate::{
         address::TransparentAddress,
         bundle::{Bundle, OutPoint, pq},
@@ -1330,6 +1425,22 @@ mod pq_tests {
     }
 
     #[test]
+    fn trait_object_signers_reach_sized_signer_bounds() {
+        fn requires_sized<S: PqSigner>(
+            signer: &S,
+            requests: &[PqSigningRequest],
+        ) -> Result<PqSigningOutcome, S::Error> {
+            signer.sign(requests)
+        }
+
+        let direct = NoPqKeys.sign(&[]);
+        let borrowed: &dyn PqSigner<Error = Infallible> = &NoPqKeys;
+        let boxed: Box<dyn PqSigner<Error = Infallible>> = Box::new(NoPqKeys);
+        assert_eq!(requires_sized(&borrowed, &[]), direct);
+        assert_eq!(requires_sized(&boxed, &[]), direct);
+    }
+
+    #[test]
     fn output_only_signing_preserves_pq_outputs_without_callbacks() {
         let mut builder = TransparentBuilder::<u64>::empty();
         let expected = outputs();
@@ -1338,9 +1449,10 @@ mod pq_tests {
         }
         let bundle = builder.build().unwrap();
         let signing_set = TransparentSigningSet::new();
+        let signer: &dyn PqSigner<Error = Infallible> = &NoPqKeys;
         let direct = bundle
             .clone()
-            .apply_signatures(|_| panic!("no inputs to hash"), &signing_set, &NoPqKeys)
+            .apply_signatures(|_| panic!("no inputs to hash"), &signing_set, signer)
             .unwrap();
         assert_eq!(direct.pq_outputs(), &expected);
         let fallible = bundle
@@ -1348,7 +1460,7 @@ mod pq_tests {
             .try_apply_signatures::<_, _, Error>(
                 |_| panic!("no inputs to hash"),
                 &signing_set,
-                &NoPqKeys,
+                signer,
             )
             .unwrap();
         assert_eq!(fallible.pq_outputs(), &expected);
@@ -1535,7 +1647,7 @@ mod pq_tests {
             builder.add_pq_output(outputs()[0].clone());
             assert!(matches!(
                 builder.build_for_pczt(),
-                Err(Error::UnsupportedPq)
+                Err(Error::UnsupportedPcztPqScheme(UNKNOWN_SCHEME))
             ));
         }
     }
@@ -1553,8 +1665,72 @@ mod pq_tests {
             }
             assert!(matches!(
                 builder.build_for_pczt(),
-                Err(Error::UnsupportedPq)
+                Err(Error::UnsupportedPcztPqScheme(UNKNOWN_SCHEME))
             ));
+        }
+    }
+
+    #[test]
+    fn pczt_preserves_pq_outputs_and_legacy_output_order() {
+        let mut builder = TransparentBuilder::empty();
+        let pq_output = pq::Output::new(
+            PQ_VALUES[0],
+            pq::Scheme::BONSAI,
+            pq::Commitment::from_bytes([3; pq::COMMITMENT_BYTES]),
+        );
+        builder.add_pq_output(pq_output.clone());
+        builder.add_output(&RECIPIENT, LEGACY_VALUE).unwrap();
+        builder.add_pq_output(pq_output.clone());
+        let bundle = builder.build_for_pczt().unwrap().unwrap();
+        assert_eq!(bundle.outputs.len(), 1);
+        assert_eq!(bundle.outputs[0].value, LEGACY_VALUE);
+        assert_eq!(bundle.pq_outputs.len(), 2);
+        for output in &bundle.pq_outputs {
+            assert_eq!(output.value, pq_output.value());
+            assert_eq!(output.format, pq::Format::V0);
+            assert_eq!(output.scheme, pq::Scheme::BONSAI);
+            assert_eq!(output.commitment, *pq_output.commitment());
+            assert!(output.body.is_none());
+        }
+    }
+
+    #[cfg(feature = "transparent-inputs")]
+    #[test]
+    fn pczt_preserves_spent_pq_coins_and_bodies_in_independent_order() {
+        let mut builder = TransparentBuilder::empty();
+        let first = pq::Output::new(
+            PQ_VALUES[0],
+            pq::Scheme::BONSAI,
+            pq::Commitment::from_body(&[0]),
+        );
+        let second = pq::Output::new(
+            PQ_VALUES[1],
+            pq::Scheme::BONSAI,
+            pq::Commitment::from_body(&[0, 0]),
+        );
+        let expected = [
+            PqInputInfo::from_parts(OutPoint::new([2; 32], 1), first, script::Code(vec![0]))
+                .unwrap(),
+            PqInputInfo::from_parts(OutPoint::new([3; 32], 0), second, script::Code(vec![0, 0]))
+                .unwrap(),
+        ];
+        for input in &expected {
+            builder.add_pq_input(input.clone());
+        }
+        builder.add_input(legacy_input(0).1);
+        let bundle = builder.build_for_pczt().unwrap().unwrap();
+        assert_eq!(bundle.inputs.len(), 1);
+        assert_eq!(bundle.pq_inputs.len(), expected.len());
+        for (input, info) in bundle.pq_inputs.iter().zip(&expected) {
+            assert_eq!(input.prevout_txid, *info.outpoint().hash());
+            assert_eq!(input.prevout_index, info.outpoint().n());
+            assert_eq!(input.sequence, None);
+            assert_eq!(input.value, info.coin().value());
+            assert_eq!(input.format, pq::Format::V0);
+            assert_eq!(input.scheme, info.coin().scheme());
+            assert_eq!(input.commitment, *info.coin().commitment());
+            assert_eq!(input.body.as_ref().unwrap(), &info.body().0);
+            assert!(input.input_script.is_none());
         }
     }
 
@@ -1597,7 +1773,11 @@ mod pq_tests {
 
         /// A Bonsai key determined by `seed`.
         fn bonsai_key(seed: u8) -> SigningKey {
-            SigningKey::from_seed(KeyMode::Regular, [seed; 40], [seed.wrapping_add(1); 20])
+            SigningKey::from_seed(
+                KeyMode::Regular,
+                &mut [seed; 40],
+                [seed.wrapping_add(1); 20],
+            )
         }
 
         fn public_key(key: &SigningKey) -> bonsai::PublicKey {
@@ -1747,7 +1927,7 @@ mod pq_tests {
         fn sign(
             builder: TransparentBuilder<u64>,
             signing_set: &TransparentSigningSet,
-            signer: &impl PqSigner<Error = SignerFailure>,
+            signer: &dyn PqSigner<Error = SignerFailure>,
         ) -> Result<Bundle<Authorized, u64>, TestError> {
             builder
                 .build()

@@ -51,7 +51,7 @@ use corez::io::{self, Read, Write};
 // `valid_in_branch` matches on every branch by bare name.
 use zcash_protocol::consensus::BranchId::*;
 use zcash_protocol::{
-    consensus::{BlockHeight, BranchId},
+    consensus::{self, BlockHeight, BranchId},
     constants::{
         V3_TX_VERSION, V3_VERSION_GROUP_ID, V4_TX_VERSION, V4_VERSION_GROUP_ID, V5_TX_VERSION,
         V5_VERSION_GROUP_ID, V6_TX_VERSION, V6_VERSION_GROUP_ID, V7_TX_VERSION,
@@ -324,6 +324,22 @@ impl TxVersion {
         }
     }
 
+    /// Suggests the transaction version for a transaction expected to be mined at a height.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs:
+    /// - `params`: the consensus parameters of the network.
+    /// - `height`: the height at which the transaction is expected to be mined.
+    ///
+    /// Outputs: the version that [`TxVersion::suggested_for_branch`] gives for the consensus
+    /// branch active at `height`.
+    ///
+    /// Side effects: None.
+    pub fn suggested_for_height<P: consensus::Parameters>(params: &P, height: BlockHeight) -> Self {
+        Self::suggested_for_branch(BranchId::for_height(params, height))
+    }
+
     /// Returns `true` if this transaction version is valid for us in the specified consensus
     /// branch, `false` otherwise.
     pub fn valid_in_branch(&self, consensus_branch_id: BranchId) -> bool {
@@ -362,13 +378,7 @@ impl TxVersion {
                 #[cfg(zcash_unstable = "nutachyon")]
                 NuTachyon => true,
             },
-            TxVersion::V7 => match consensus_branch_id {
-                Sprout | Overwinter | Sapling | Blossom | Heartwood | Canopy | Nu5 | Nu6
-                | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Zsa => false,
-                Nu8 => true,
-                #[cfg(zcash_unstable = "nutachyon")]
-                NuTachyon => true,
-            },
+            TxVersion::V7 => consensus_branch_id.supports_v7_transactions(),
         }
     }
 }

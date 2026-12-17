@@ -90,7 +90,7 @@ where
         // This closure can do DB lookups to fetch the value of each transparent input.
         #[cfg(feature = "transparent-inputs")]
         if let Some(out) = _wallet_db.get_wallet_transparent_output(_outpoint, None)? {
-            Ok(Some(out.txout().value()))
+            Ok(Some(out.value()))
         } else {
             // If we can’t find it, fee computation can't complete accurately
             Ok(None)
@@ -1257,11 +1257,13 @@ where
     AccountId: Copy + core::fmt::Debug + std::hash::Hash + std::cmp::Eq,
 {
     let mut result = vec![];
+    // The wallet does not yet detect PQ outputs, so only the legacy outputs are read. Each
+    // one keeps the outpoint index that it has among the outputs of both lists.
     for (output_index, txout) in tx
         .transparent_bundle()
         .iter()
-        .flat_map(|b| b.vout().iter())
-        .enumerate()
+        .flat_map(|b| b.outputs_with_index())
+        .filter_map(|(index, output)| output.legacy().map(|txout| (index, txout)))
     {
         let script_kind = txout.script_kind();
         if let Some(address) = script_kind
@@ -1289,7 +1291,7 @@ where
                 );
                 result.push(
                     WalletTransparentOutput::from_parts(
-                        OutPoint::new(tx.txid().into(), u32::try_from(output_index).unwrap()),
+                        OutPoint::new(tx.txid().into(), output_index),
                         txout.clone(),
                         mined_height,
                         Some(account_uuid),
@@ -1313,7 +1315,7 @@ where
                 if let Some(account_id) = funding_account {
                     result.push(
                         WalletTransparentOutput::from_parts(
-                            OutPoint::new(tx.txid().into(), u32::try_from(output_index).unwrap()),
+                            OutPoint::new(tx.txid().into(), output_index),
                             txout.clone(),
                             mined_height,
                             None,
@@ -1604,11 +1606,9 @@ where
     // a problem in wallet recovery, where transactions can be processed out of
     // order: queuing here ensures the spend is detected even when the receive
     // side is processed first.
-    wallet_db.queue_transparent_spend_detection(
-        *output.recipient_address(),
-        tx_ref,
-        output.outpoint().n(),
-    )?;
+    if let Some(address) = output.recipient().legacy() {
+        wallet_db.queue_transparent_spend_detection(*address, tx_ref, output.outpoint().n())?;
+    }
 
     Ok(())
 }

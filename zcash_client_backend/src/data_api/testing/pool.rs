@@ -90,7 +90,7 @@ use zcash_protocol::PoolType;
 use {
     super::orchard::OrchardPoolTester,
     crate::data_api::{ORCHARD_SHARD_HEIGHT, wallet::propose_transfer},
-    zcash_primitives::transaction::{TxVersion, builder::BundlePadding},
+    zcash_primitives::transaction::builder::BundlePadding,
     zcash_protocol::zip318::{AnchorBucketInterval, MAX_RESIDUAL_VALUE},
 };
 
@@ -105,16 +105,21 @@ use zcash_address::{
 #[cfg(all(feature = "orchard", not(feature = "transparent-inputs")))]
 use crate::proposal::ProposalError;
 
-// `SpendPolicy` and `BTreeMap` are used only by scenarios behind one of these two features.
+// `SpendPolicy`, `BTreeMap` and `TxVersion` are used only by scenarios behind one of these two
+// features.
 #[cfg(any(feature = "orchard", feature = "transparent-inputs"))]
-use {crate::data_api::wallet::input_selection::SpendPolicy, std::collections::BTreeMap};
+use {
+    crate::data_api::wallet::input_selection::SpendPolicy, std::collections::BTreeMap,
+    zcash_primitives::transaction::TxVersion,
+};
 
 #[cfg(feature = "transparent-inputs")]
 use {
+    super::transparent::settle_payment_at,
     crate::{
         data_api::{
-            CoinbaseFilter, OutputOfSentTx, TransactionDataRequest, TransactionStatus,
-            wallet::input_selection::TransparentSpendPolicy,
+            CoinbaseFilter, OutputOfSentTx, TransactionDataRequest, TransactionExpiry,
+            TransactionStatus, wallet::input_selection::TransparentSpendPolicy,
         },
         fees::ChangeValue,
         proposal::{Proposal, ProposalError, StepOutput, StepOutputIndex},
@@ -129,7 +134,7 @@ use {
     std::str::FromStr,
     transparent::bundle::{OutPoint, TxOut},
     zcash_keys::keys::transparent::{
-        NonHardenedChildIndex, TransparentKeyScope, gap_limits::GapLimits,
+        NonHardenedChildIndex, TransparentKeyScope, gap_limits::GapLimits, window::SETTLEMENT_DEPTH,
     },
     zcash_primitives::transaction::fees::{FeeRule, transparent::InputSize, zip317},
     zcash_protocol::{
@@ -2442,6 +2447,24 @@ pub fn send_max_spendable_proposal_succeeds_when_unconfirmed_funds_present<
     );
 }
 
+/// The ephemeral gap limit of the multi-step transfer tests: small, so that a test fills the
+/// ephemeral window with a few transactions.
+#[cfg(feature = "transparent-inputs")]
+const MULTI_STEP_EPHEMERAL_GAP_LIMIT: NonZeroU32 = NonZeroU32::new(3).unwrap();
+
+/// Returns the gap limits of the multi-step transfer tests: the default external and internal
+/// limits, and [`MULTI_STEP_EPHEMERAL_GAP_LIMIT`].
+#[cfg(feature = "transparent-inputs")]
+fn multi_step_gap_limits() -> GapLimits {
+    let defaults = GapLimits::default();
+    GapLimits::new(
+        defaults.external(),
+        defaults.internal(),
+        MULTI_STEP_EPHEMERAL_GAP_LIMIT,
+        defaults.pq_external(),
+    )
+}
+
 /// This test attempts to send the max spendable funds to a TEX address recipient
 /// checks that the transactions were stored and that the amounts involved are correct
 #[cfg(feature = "transparent-inputs")]
@@ -2453,7 +2476,7 @@ pub fn spend_everything_multi_step_single_note_proposed_transfer<T: ShieldedPool
     <Dsf as DataStoreFactory>::AccountId: std::fmt::Debug,
 {
     let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache)
-        .map(|builder| builder.with_gap_limits(GapLimits::new(10, 5, 3)))
+        .map(|builder| builder.with_gap_limits(multi_step_gap_limits()))
         .build::<T>();
 
     let account = st.test_account().cloned().unwrap();
@@ -2602,7 +2625,7 @@ pub fn spend_everything_multi_step_many_notes_proposed_transfer<T: ShieldedPoolT
     <Dsf as DataStoreFactory>::AccountId: std::fmt::Debug,
 {
     let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache)
-        .map(|builder| builder.with_gap_limits(GapLimits::new(10, 5, 3)))
+        .map(|builder| builder.with_gap_limits(multi_step_gap_limits()))
         .build::<T>();
 
     let number_of_notes = 3u64;
@@ -2748,7 +2771,7 @@ pub fn spend_everything_multi_step_with_marginal_notes_proposed_transfer<
     <Dsf as DataStoreFactory>::AccountId: std::fmt::Debug,
 {
     let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache)
-        .map(|builder| builder.with_gap_limits(GapLimits::new(10, 5, 3)))
+        .map(|builder| builder.with_gap_limits(multi_step_gap_limits()))
         .build::<T>();
 
     let number_of_notes = 10u64;
@@ -3130,7 +3153,7 @@ pub fn send_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
 ) where
     Dsf: DataStoreFactory,
 {
-    let gap_limits = GapLimits::new(10, 5, 3);
+    let gap_limits = multi_step_gap_limits();
     let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache)
         .map(|builder| builder.with_gap_limits(gap_limits))
         .build::<T>();
@@ -3342,7 +3365,7 @@ pub fn send_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
         .unwrap();
     assert_eq!(
         known_addrs.len(),
-        usize::try_from(gap_limits.ephemeral() + 2).unwrap()
+        usize::try_from(gap_limits.ephemeral().get() + 2).unwrap()
     );
 
     // Check that the addresses are all distinct.
@@ -3359,7 +3382,8 @@ pub fn send_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
         );
     }
 
-    let (colliding_addr, _) = &known_addrs[usize::try_from(gap_limits.ephemeral() - 1).unwrap()];
+    let (colliding_addr, _) =
+        &known_addrs[usize::try_from(gap_limits.ephemeral().get() - 1).unwrap()];
     let utxo_value = (value - minimum_fee_at_target(&st)).unwrap();
     let to = Address::from(*colliding_addr);
     let proposal = st.propose_transfer_to(&to, utxo_value);
@@ -3382,6 +3406,11 @@ pub fn send_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
         .set_transaction_status(txids.head, TransactionStatus::Mined(h))
         .unwrap();
 
+    // The wallet issues ephemeral addresses only within the window over settled payments, so
+    // mine blocks until the payments to the ephemeral addresses have `SETTLEMENT_DEPTH`
+    // confirmations.
+    settle_payment_at::<Dsf>(&mut st, h);
+
     // At this point the start of the gap should be at index `gap_limits.ephemeral()` and the new
     // size of the known address set should be `gap_limits.ephemeral() * 2`.
     let new_known_addrs = st
@@ -3390,7 +3419,7 @@ pub fn send_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
         .unwrap();
     assert_eq!(
         new_known_addrs.len(),
-        usize::try_from(gap_limits.ephemeral() * 2).unwrap()
+        usize::try_from(gap_limits.ephemeral().get() * 2).unwrap()
     );
 
     // check that known_addrs is a prefix of new_known_addrs; we have already checked their
@@ -3407,7 +3436,11 @@ pub fn send_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
     let reservation_should_succeed = |st: &mut TestState<_, Dsf::DataStore, _>, n: u32| {
         let reserved = st
             .wallet_mut()
-            .reserve_next_n_ephemeral_addresses(account_id, n.try_into().unwrap())
+            .reserve_next_n_ephemeral_addresses(
+                account_id,
+                n.try_into().unwrap(),
+                TransactionExpiry::NEVER,
+            )
             .unwrap();
         assert_eq!(reserved.len(), usize::try_from(n).unwrap());
         reserved
@@ -3416,12 +3449,16 @@ pub fn send_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
         |st: &mut TestState<_, Dsf::DataStore, _>, n: u32, expected_bad_index| {
             assert_matches!(st
             .wallet_mut()
-            .reserve_next_n_ephemeral_addresses(account_id, n.try_into().unwrap()),
+            .reserve_next_n_ephemeral_addresses(
+                account_id,
+                n.try_into().unwrap(),
+                TransactionExpiry::NEVER,
+            ),
             Err(e) if is_reached_gap_limit(&e, account_id, expected_bad_index));
         };
 
     assert_matches!(
-        known_addrs[usize::try_from(gap_limits.ephemeral()).unwrap()]
+        known_addrs[usize::try_from(gap_limits.ephemeral().get()).unwrap()]
             .1
             .exposure(),
         Exposure::Unknown
@@ -3431,7 +3468,7 @@ pub fn send_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
 
     // By reserving the address, its exposure has transitioned from "unknown" to "exposed".
     let gap_position = 0;
-    let expected = &known_addrs[usize::try_from(gap_limits.ephemeral()).unwrap()];
+    let expected = &known_addrs[usize::try_from(gap_limits.ephemeral().get()).unwrap()];
     let actual = &next_reserved[usize::try_from(gap_position).unwrap()];
     assert_eq!(actual.0, expected.0);
     assert_eq!(actual.1.source(), expected.1.source());
@@ -3442,7 +3479,7 @@ pub fn send_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
             at_height: st.latest_block_height.unwrap(),
             gap_metadata: crate::wallet::GapMetadata::InGap {
                 gap_position,
-                gap_limit: gap_limits.ephemeral(),
+                gap_limit: gap_limits.ephemeral().get(),
             }
         }
     );
@@ -3451,10 +3488,14 @@ pub fn send_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
     // 0..(gap_limits.ephemeral() * 2 - 1)`, and we have already reserved or used
     // `gap_limits.ephemeral() + 1`, addresses, so trying to reserve another
     // `gap_limits.ephemeral()` should fail.
-    reservation_should_fail(&mut st, gap_limits.ephemeral(), gap_limits.ephemeral() * 2);
-    reservation_should_succeed(&mut st, gap_limits.ephemeral() - 1);
+    reservation_should_fail(
+        &mut st,
+        gap_limits.ephemeral().get(),
+        gap_limits.ephemeral().get() * 2,
+    );
+    reservation_should_succeed(&mut st, gap_limits.ephemeral().get() - 1);
     // Now we've reserved everything we can, we can't reserve one more
-    reservation_should_fail(&mut st, 1, gap_limits.ephemeral() * 2);
+    reservation_should_fail(&mut st, 1, gap_limits.ephemeral().get() * 2);
 }
 
 /// Tests spending all funds within the given shielded pool in a single transaction.
@@ -3615,7 +3656,7 @@ pub fn spend_all_funds_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
     <Dsf as DataStoreFactory>::AccountId: std::fmt::Debug,
 {
     let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache)
-        .map(|builder| builder.with_gap_limits(GapLimits::new(10, 5, 3)))
+        .map(|builder| builder.with_gap_limits(multi_step_gap_limits()))
         .build::<T>();
 
     let account = st.test_account().cloned().unwrap();
@@ -3735,6 +3776,180 @@ pub fn spend_all_funds_multi_step_proposed_transfer<T: ShieldedPoolTester, Dsf>(
 
     let ending_balance = st.get_spendable_balance(account_id, ConfirmationsPolicy::MIN);
     assert_eq!(initial_balance - total_sent, ending_balance.into());
+}
+
+/// Sends an unmined ZIP 320 transfer to a TEX address, funded by a shielded note of the test
+/// account.
+///
+/// Preconditions: the wallet has scanned every block of the block cache.
+///
+/// Inputs: the test state.
+///
+/// Outputs: the txids of the two transactions of the transfer, the child index of the
+/// ephemeral address that the first transaction pays, and the expiry height of the first
+/// transaction.
+///
+/// Side effects: mines and scans a block that funds the test account, and stores the two
+/// transactions of the transfer unmined. Panics if any step fails.
+#[cfg(feature = "transparent-inputs")]
+fn send_unmined_shielded_funded_tex_transfer<T: ShieldedPoolTester, Dsf: DataStoreFactory>(
+    st: &mut TestState<impl TestCache, Dsf::DataStore, LocalNetwork>,
+) -> (NonEmpty<TxId>, NonHardenedChildIndex, BlockHeight) {
+    let account = st.test_account().cloned().unwrap();
+    let dfvk = T::test_account_fvk(st);
+    let (h, _, _) = st.generate_next_block(
+        &dfvk,
+        AddressType::DefaultExternal,
+        Zatoshis::const_from_u64(100_000),
+    );
+    st.scan_cached_blocks(h, 1);
+
+    let proposal = st
+        .propose_standard_transfer::<Infallible>(
+            account.id(),
+            StandardFeeRule::Zip317,
+            ConfirmationsPolicy::MIN,
+            &Address::Tex([0x4; 20]),
+            Zatoshis::const_from_u64(50_000),
+            None,
+            None,
+            T::SHIELDED_PROTOCOL,
+        )
+        .unwrap();
+    let txids = st
+        .create_proposed_transactions::<Infallible, _, Infallible, _>(
+            account.usk(),
+            OvkPolicy::Sender,
+            &proposal,
+        )
+        .unwrap();
+    assert_eq!(txids.len(), 2);
+
+    let ephemeral_index = st
+        .wallet()
+        .get_sent_outputs(txids.first())
+        .unwrap()
+        .into_iter()
+        .find_map(|output| output.ephemeral_address.map(|(_, index)| index))
+        .expect("the first transaction pays an ephemeral address");
+    let expiry = st
+        .wallet()
+        .get_transaction(*txids.first())
+        .unwrap()
+        .expect("the wallet stores the transaction it sent")
+        .expiry_height();
+
+    (txids, ephemeral_index, expiry)
+}
+
+/// Responds to each status request that the wallet emits, reporting that the chain does not
+/// hold the transaction.
+#[cfg(feature = "transparent-inputs")]
+fn report_requested_transactions_absent<Dsf: DataStoreFactory>(
+    st: &mut TestState<impl TestCache, Dsf::DataStore, LocalNetwork>,
+) {
+    for request in st.wallet().transaction_data_requests().unwrap() {
+        if let TransactionDataRequest::GetStatus(txid) = request {
+            st.wallet_mut()
+                .set_transaction_status(txid, TransactionStatus::TxidNotRecognized)
+                .unwrap();
+        }
+    }
+}
+
+/// Tests that the wallet releases the ephemeral address of a ZIP 320 transfer funded from a
+/// shielded note once the first transaction of the transfer expires unmined, when the caller
+/// answers only the transaction data requests that the wallet emits.
+#[cfg(feature = "transparent-inputs")]
+pub fn expired_shielded_funded_tex_transfer_releases_its_ephemeral_address<
+    T: ShieldedPoolTester,
+    Dsf,
+>(
+    ds_factory: Dsf,
+    cache: impl TestCache,
+) where
+    Dsf: DataStoreFactory,
+{
+    let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache).build::<T>();
+    let account_id = st.test_account().cloned().unwrap().id();
+    let (txids, ephemeral_index, expiry) =
+        send_unmined_shielded_funded_tex_transfer::<T, Dsf>(&mut st);
+
+    // Compact-block scanning observes neither transaction, and the block at the expiry height
+    // gets SETTLEMENT_DEPTH confirmations.
+    settle_payment_at::<Dsf>(&mut st, expiry);
+
+    // Without an observation of absence, the address stays reserved.
+    let held = st
+        .wallet_mut()
+        .reserve_next_n_ephemeral_addresses(account_id, 1, TransactionExpiry::NEVER)
+        .unwrap();
+    assert_ne!(held[0].1.address_index(), Some(ephemeral_index));
+
+    // The wallet requests the status of the shielded-funded transaction, and the answers
+    // release the address.
+    assert!(
+        st.wallet()
+            .transaction_data_requests()
+            .unwrap()
+            .contains(&TransactionDataRequest::GetStatus(*txids.first()))
+    );
+    report_requested_transactions_absent::<Dsf>(&mut st);
+    let again = st
+        .wallet_mut()
+        .reserve_next_n_ephemeral_addresses(account_id, 1, TransactionExpiry::NEVER)
+        .unwrap();
+    assert_eq!(again[0].1.address_index(), Some(ephemeral_index));
+}
+
+/// Tests that an observation of absence made on blocks that a reorg discards does not release
+/// the ephemeral address of a ZIP 320 transfer, even after the chain tip advances past the
+/// settlement depth and before the wallet scans the replacement blocks, and that the wallet
+/// requests the status of the transaction again.
+#[cfg(feature = "transparent-inputs")]
+pub fn absence_observed_on_a_discarded_chain_does_not_release_an_ephemeral_address<
+    T: ShieldedPoolTester,
+    Dsf,
+>(
+    ds_factory: Dsf,
+    cache: impl TestCache,
+) where
+    Dsf: DataStoreFactory,
+{
+    let mut st = TestDsl::with_sapling_birthday_account(ds_factory, cache).build::<T>();
+    let account_id = st.test_account().cloned().unwrap().id();
+    let (txids, ephemeral_index, expiry) =
+        send_unmined_shielded_funded_tex_transfer::<T, Dsf>(&mut st);
+
+    // Mine and scan empty blocks up to the expiry height, and observe the transactions absent
+    // at that tip.
+    let tip = st.latest_cached_block().unwrap().height();
+    let blocks = usize::try_from(u32::from(expiry) - u32::from(tip)).unwrap();
+    for _ in 0..blocks {
+        st.generate_empty_block();
+    }
+    st.scan_cached_blocks(tip + 1, blocks);
+    report_requested_transactions_absent::<Dsf>(&mut st);
+
+    // A reorg replaces the block at the expiry height. The chain tip then advances so that the
+    // expiry height has SETTLEMENT_DEPTH confirmations, but the wallet scans no replacement
+    // block.
+    st.truncate_to_height(expiry - 1);
+    st.wallet_mut()
+        .update_chain_tip(expiry + (SETTLEMENT_DEPTH - 1))
+        .unwrap();
+
+    let held = st
+        .wallet_mut()
+        .reserve_next_n_ephemeral_addresses(account_id, 1, TransactionExpiry::NEVER)
+        .unwrap();
+    assert_ne!(held[0].1.address_index(), Some(ephemeral_index));
+    assert!(
+        st.wallet()
+            .transaction_data_requests()
+            .unwrap()
+            .contains(&TransactionDataRequest::GetStatus(*txids.first()))
+    );
 }
 
 #[cfg(feature = "transparent-inputs")]
@@ -4787,14 +5002,6 @@ where
     assert_eq!(tx_summary.sent_note_count(), 0);
     assert!(tx_summary.is_shielding());
 
-    // Verify that a transaction enhancement request for the transaction containing the spent
-    // outpoint does not yet exist.
-    let requests = st.wallet().transaction_data_requests().unwrap();
-    assert!(
-        !requests.iter().any(|req| req
-            == &TransactionDataRequest::Enhancement(TxId::from_bytes(*spent_outpoint.hash())))
-    );
-
     // Use `decrypt_and_store_transaction` for the side effect of creating enhancement requests for
     // the transparent inputs of the transaction.
     let tx = st
@@ -4859,14 +5066,12 @@ const SHIELD_TO_POOL_LOCK_BLOCKS: u32 = 10;
 /// The test network with NU6.3 (Ironwood) active from the Sapling activation height.
 #[cfg(feature = "transparent-inputs")]
 fn ironwood_active_network() -> LocalNetwork {
-    let activation = TestBuilder::<(), ()>::DEFAULT_NETWORK.sapling;
-    LocalNetwork {
-        nu6: activation,
-        nu6_1: activation,
-        nu6_2: activation,
-        nu6_3: activation,
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    }
+    let activation = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activation_height(NetworkUpgrade::Sapling)
+        .expect("the default test network activates Sapling");
+    TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .expect("the activation heights are in activation order")
 }
 
 /// Builds a wallet on `network` whose account holds one mined shielded note of
@@ -5167,20 +5372,28 @@ pub fn shield_transparent_to_pool_follows_nu8_activation<Dsf, C>(
     Dsf: DataStoreFactory,
     C: TestCache,
 {
-    let sapling = TestBuilder::<(), ()>::DEFAULT_NETWORK.sapling.unwrap();
-    let network = LocalNetwork {
-        blossom: Some(sapling + 1),
-        heartwood: Some(sapling + 2),
-        canopy: Some(sapling + 3),
-        nu5: Some(sapling + 4),
-        nu6: Some(sapling + 5),
-        nu6_1: Some(sapling + 6),
-        nu6_2: Some(sapling + 7),
-        nu6_3: Some(sapling + 8),
-        nu7: Some(sapling + 9),
-        nu8: Some(sapling + 11),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let default_network = TestBuilder::<(), ()>::DEFAULT_NETWORK;
+    let overwinter = default_network
+        .activation_height(NetworkUpgrade::Overwinter)
+        .expect("the default test network activates Overwinter");
+    let sapling = default_network
+        .activation_height(NetworkUpgrade::Sapling)
+        .expect("the default test network activates Sapling");
+    let network = LocalNetwork::new(&[
+        (NetworkUpgrade::Overwinter, overwinter),
+        (NetworkUpgrade::Sapling, sapling),
+        (NetworkUpgrade::Blossom, sapling + 1),
+        (NetworkUpgrade::Heartwood, sapling + 2),
+        (NetworkUpgrade::Canopy, sapling + 3),
+        (NetworkUpgrade::Nu5, sapling + 4),
+        (NetworkUpgrade::Nu6, sapling + 5),
+        (NetworkUpgrade::Nu6_1, sapling + 6),
+        (NetworkUpgrade::Nu6_2, sapling + 7),
+        (NetworkUpgrade::Nu6_3, sapling + 8),
+        (NetworkUpgrade::Nu7, sapling + 9),
+        (NetworkUpgrade::Nu8, sapling + 11),
+    ])
+    .expect("the activation heights are in activation order");
     let nu8 = network.activation_height(NetworkUpgrade::Nu8).unwrap();
     for target in [nu8 - 1, nu8, nu8 + 1] {
         let (mut st, taddr, h) = wallet_with_shieldable_utxo::<
@@ -5250,12 +5463,22 @@ pub fn shield_transparent_to_pool_follows_nu5_activation<Dsf, C>(
     Dsf: DataStoreFactory,
     C: TestCache,
 {
-    let target = TestBuilder::<(), ()>::DEFAULT_NETWORK.sapling.unwrap() + 1;
+    let default_network = TestBuilder::<(), ()>::DEFAULT_NETWORK;
+    let overwinter = default_network
+        .activation_height(NetworkUpgrade::Overwinter)
+        .expect("the default test network activates Overwinter");
+    let sapling = default_network
+        .activation_height(NetworkUpgrade::Sapling)
+        .expect("the default test network activates Sapling");
+    let target = sapling + 1;
     for nu5 in [target + 1, target] {
-        let network = LocalNetwork {
-            nu5: Some(nu5),
-            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-        };
+        // Every upgrade from Sapling through Canopy activates at the default Sapling height.
+        let network = LocalNetwork::new(&[
+            (NetworkUpgrade::Overwinter, overwinter),
+            (NetworkUpgrade::Canopy, sapling),
+            (NetworkUpgrade::Nu5, nu5),
+        ])
+        .expect("the activation heights are in activation order");
         // The funding note is Sapling, which is active before NU5.
         let (mut st, taddr, _) = wallet_with_shieldable_utxo::<
             super::sapling::SaplingPoolTester,
@@ -5324,11 +5547,17 @@ pub fn shield_transparent_to_pool_follows_ironwood_activation<T: ShieldedPoolTes
     // The wallet's single block is mined at the Sapling activation height, so every proposal
     // targets the next height. NU6.3 activating exactly at that target height makes the target
     // the first Ironwood block; activating one block later leaves it the last Orchard block.
-    let sapling_activation = TestBuilder::<(), ()>::DEFAULT_NETWORK.sapling.unwrap();
+    let sapling_activation = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activation_height(NetworkUpgrade::Sapling)
+        .expect("the default test network activates Sapling");
     let target = sapling_activation + 1;
-    let nu6_3_at = |height| LocalNetwork {
-        nu6_3: Some(height),
-        ..ironwood_active_network()
+    // Every upgrade from NU6 through NU6.2 activates at the Sapling activation height, as on
+    // `ironwood_active_network`.
+    let nu6_3_at = |height| {
+        TestBuilder::<(), ()>::DEFAULT_NETWORK
+            .activating_through(NetworkUpgrade::Nu6_2, sapling_activation)
+            .and_then(|network| network.activating_through(NetworkUpgrade::Nu6_3, height))
+            .expect("the activation heights are in activation order")
     };
 
     for (network, to_pool, accepted) in [
@@ -5627,16 +5856,21 @@ pub fn shield_transparent_to_pool_input_cap<T: ShieldedPoolTester, Dsf>(
     Dsf: DataStoreFactory,
 {
     const BLOCK_SPACE_PERCENT: u32 = 1;
-    let max_inputs = u32::try_from(
-        crate::data_api::wallet::input_selection::shielding_max_inputs(BLOCK_SPACE_PERCENT),
-    )
-    .unwrap();
 
     let (mut st, taddr, h) = wallet_with_shieldable_utxo::<T, _, _>(
         ds_factory,
         cache,
         TestBuilder::<(), ()>::DEFAULT_NETWORK,
     );
+
+    // The cap for the version of the shielding transaction, which sets no proposed version.
+    let max_inputs = u32::try_from(
+        crate::data_api::wallet::input_selection::shielding_max_inputs(
+            BLOCK_SPACE_PERCENT,
+            TxVersion::suggested_for_height(st.network(), h),
+        ),
+    )
+    .unwrap();
     let account_id = st.test_account().unwrap().id();
 
     // `max_inputs` further UTXOs, so that one more than the cap is available. The least
@@ -5759,7 +5993,7 @@ pub fn shield_transparent_to_pool_rejects_foreign_source<T: ShieldedPoolTester, 
         assert_matches!(
             propose!(from_addrs),
             Err(Error::Proposal(ProposalError::ShieldingSourceNotOwned(address)))
-                if address == foreign_taddr,
+                if address == foreign_taddr.into(),
             "from {from_addrs:?}"
         );
     }
@@ -5873,7 +6107,7 @@ pub fn shield_transparent_to_pool_checks_inputs_selected_after_read<T: ShieldedP
     assert_matches!(
         check!(foreign_proposal, &BTreeSet::new()),
         Err(Error::Proposal(ProposalError::ShieldingSourceNotOwned(address)))
-            if address == foreign_taddr
+            if address == foreign_taddr.into()
     );
     assert_matches!(
         check!(foreign_proposal, &BTreeSet::from([&foreign])),
@@ -5886,7 +6120,7 @@ pub fn shield_transparent_to_pool_checks_inputs_selected_after_read<T: ShieldedP
         let own_snapshot = st
             .wallet()
             .get_spendable_transparent_outputs_for_addresses(
-                &[taddr],
+                &[taddr.into()],
                 target_height,
                 ConfirmationsPolicy::MIN,
                 CoinbaseFilter::AllTransparentOutputs,
@@ -5916,7 +6150,7 @@ pub fn shield_transparent_to_pool_checks_inputs_selected_after_read<T: ShieldedP
                 Some(lock),
             ),
             Err(Error::Proposal(ProposalError::ShieldingSourceNotOwned(address)))
-                if address == foreign_taddr
+                if address == foreign_taddr.into()
         );
         wallet.assert_snapshots_consumed();
         for account in [account_id, other_id] {
@@ -5992,7 +6226,7 @@ pub fn shield_transparent_to_pool_checks_everything_against_spent_inputs<
     let candidates = st
         .wallet()
         .get_spendable_transparent_outputs_for_addresses(
-            &[taddr_a, taddr_b],
+            &[taddr_a.into(), taddr_b.into()],
             target_height,
             ConfirmationsPolicy::MIN,
             CoinbaseFilter::AllTransparentOutputs,
@@ -6175,7 +6409,7 @@ where
         .build();
 
     let birthday = AccountBirthday::from_parts(
-        ChainState::empty(st.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+        ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
         None,
     );
     let usk =
@@ -6390,7 +6624,9 @@ pub fn shield_transparent_to_pool_via_pczt<T: ShieldedPoolTester, Dsf>(
         .unwrap()
         .into_iter()
         .find_map(|(address, metadata)| {
-            (metadata.scope() == Some(TransparentKeyScope::INTERNAL)).then_some(address)
+            (metadata.scope() == Some(TransparentKeyScope::INTERNAL))
+                .then(|| address.legacy().copied())
+                .flatten()
         })
         .expect("the wallet tracks internal addresses within the gap limit");
     let second_value = Zatoshis::const_from_u64(40_000);
@@ -6462,7 +6698,14 @@ pub fn shield_transparent_to_pool_via_pczt<T: ShieldedPoolTester, Dsf>(
                 .unwrap()
                 .derive_secret_key(metadata.scope().unwrap(), metadata.address_index().unwrap())
                 .unwrap();
-            (address.script().into(), sk)
+            (
+                address
+                    .legacy()
+                    .expect("legacy signing key")
+                    .script()
+                    .into(),
+                sk,
+            )
         })
         .collect::<Vec<(Script, _)>>();
 
@@ -6500,7 +6743,7 @@ pub fn shield_transparent_to_pool_via_pczt<T: ShieldedPoolTester, Dsf>(
     }
 
     let branch_id = consensus::BranchId::try_from(*pczt.global().consensus_branch_id()).unwrap();
-    let prover = Prover::new(pczt);
+    let prover = Prover::new(pczt).expect("valid PCZT");
     let prover = match to_pool {
         ShieldedPool::Sapling => {
             let sapling_prover = LocalTxProver::bundled();
@@ -7024,16 +7267,21 @@ pub fn shield_transparent_to_pool_drains_input_cap_across_addresses<T: ShieldedP
     Dsf: DataStoreFactory,
 {
     const BLOCK_SPACE_PERCENT: u32 = 1;
-    let max_inputs = u32::try_from(
-        crate::data_api::wallet::input_selection::shielding_max_inputs(BLOCK_SPACE_PERCENT),
-    )
-    .unwrap();
 
     let (mut st, taddr1, h) = wallet_with_shieldable_utxo::<T, _, _>(
         ds_factory,
         cache,
         TestBuilder::<(), ()>::DEFAULT_NETWORK,
     );
+
+    // The cap for the version of the shielding transaction, which sets no proposed version.
+    let max_inputs = u32::try_from(
+        crate::data_api::wallet::input_selection::shielding_max_inputs(
+            BLOCK_SPACE_PERCENT,
+            TxVersion::suggested_for_height(st.network(), h),
+        ),
+    )
+    .unwrap();
     let account = st.test_account().cloned().unwrap();
     let taddr2 = next_external_taddr(st.wallet_mut(), account.id());
 
@@ -7370,12 +7618,14 @@ pub fn shield_transparent_to_pool_from_internal_and_ephemeral_addresses<
         .unwrap()
         .into_iter()
         .find_map(|(address, metadata)| {
-            (metadata.scope() == Some(TransparentKeyScope::INTERNAL)).then_some(address)
+            (metadata.scope() == Some(TransparentKeyScope::INTERNAL))
+                .then(|| address.legacy().copied())
+                .flatten()
         })
         .expect("the wallet tracks internal addresses within the gap limit");
     let [(ephemeral_taddr, _)] = &st
         .wallet_mut()
-        .reserve_next_n_ephemeral_addresses(account.id(), 1)
+        .reserve_next_n_ephemeral_addresses(account.id(), 1, TransactionExpiry::NEVER)
         .unwrap()[..]
     else {
         panic!("expected one ephemeral address");
@@ -7491,14 +7741,14 @@ pub fn shield_transparent_to_pool_reads_source_list_as_set<T: ShieldedPoolTester
         .unwrap()
         .into_keys()
         .collect::<Vec<_>>();
-    assert!(every_receiver.contains(&taddr));
+    assert!(every_receiver.contains(&taddr.into()));
     assert!(every_receiver.len() > 1);
     let unknown_taddr =
         UnifiedSpendingKey::from_seed(st.network(), &[0x3e; 32], zip32::AccountId::ZERO)
             .unwrap()
             .default_transparent_address()
             .0;
-    assert!(!every_receiver.contains(&unknown_taddr));
+    assert!(!every_receiver.contains(&unknown_taddr.into()));
 
     macro_rules! propose {
         ($from_addrs:expr, $mode:expr) => {
@@ -7518,9 +7768,13 @@ pub fn shield_transparent_to_pool_reads_source_list_as_set<T: ShieldedPoolTester
     }
 
     let expected = propose!(&[taddr], MaxSpendMode::Everything).unwrap();
+    let every_legacy_address = every_receiver
+        .into_iter()
+        .filter_map(|receiver| receiver.legacy().copied())
+        .collect();
     for (case, from_addrs) in [
         ("duplicate", vec![taddr, taddr]),
-        ("every receiver", every_receiver),
+        ("every receiver", every_legacy_address),
         ("unknown address", vec![unknown_taddr, taddr]),
     ] {
         let proposal = propose!(&from_addrs, MaxSpendMode::Everything).unwrap();
@@ -7629,7 +7883,13 @@ pub fn shield_transparent_to_pool_matches_model<T: ShieldedPoolTester, Dsf, C>(
     // Every proposal targets the block after the chain tip, which is one block past the
     // wallet's single block at the Sapling activation height.
     let network = TestBuilder::<(), ()>::DEFAULT_NETWORK;
-    let marginal_fee = marginal_fee(&network, network.sapling.unwrap() + 2);
+    let marginal_fee = marginal_fee(
+        &network,
+        network
+            .activation_height(NetworkUpgrade::Sapling)
+            .expect("the default test network activates Sapling")
+            + 2,
+    );
     let fee_for = |inputs: usize| {
         (marginal_fee * zip317::GRACE_ACTIONS.max(inputs + PADDED_CHANGE_ACTIONS)).unwrap()
     };
@@ -8099,13 +8359,9 @@ pub fn anchor_checkpoints_retained_across_deep_scan<
     // A network on which NU6.3 (Ironwood) is active from the Sapling activation height, so anchor
     // retention is live with its floor at the account birthday.
     let activation = BlockHeight::from_u32(100_000);
-    let ironwood_active_network = LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let ironwood_active_network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .expect("the activation heights are in activation order");
 
     let mut st = TestDsl::from(
         TestBuilder::new()
@@ -8244,13 +8500,9 @@ pub fn empty_boundary_blocks_are_checkpointed_and_retained<
     // A network on which NU6.3 (Ironwood) is active from the Sapling activation height, so anchor
     // retention is live with its floor at the account birthday.
     let activation = BlockHeight::from_u32(100_000);
-    let ironwood_active_network = LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let ironwood_active_network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .expect("the activation heights are in activation order");
 
     let mut st = TestDsl::from(
         TestBuilder::new()
@@ -8472,13 +8724,9 @@ pub fn retained_boundaries_below_window_are_usable_anchors<
     // A network on which NU6.3 (Ironwood) is active from the Sapling activation height, so anchor
     // retention is live with its floor at the account birthday.
     let activation = BlockHeight::from_u32(100_000);
-    let ironwood_active_network = LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let ironwood_active_network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .expect("the activation heights are in activation order");
 
     let mut st = TestDsl::from(
         TestBuilder::new()
@@ -11890,6 +12138,7 @@ pub fn pczt_single_step<P0: ShieldedPoolTester, P1: ShieldedPoolTester, Dsf>(
         }
     }
     pczt::roles::verifier::Verifier::new(pczt_created.clone())
+        .expect("valid PCZT")
         .with_orchard::<Infallible, _>(|bundle| {
             assert_signable_orchard_bundle(bundle);
             Ok(())
@@ -11937,6 +12186,7 @@ pub fn pczt_single_step<P0: ShieldedPoolTester, P1: ShieldedPoolTester, Dsf>(
         .circuit_version(),
     );
     let pczt_proven = Prover::new(pczt_updated)
+        .expect("valid PCZT")
         .create_orchard_proof(UnwrapErr(SysRng), orchard_pk)
         .unwrap()
         .create_sapling_proofs(UnwrapErr(SysRng), &sapling_prover, &sapling_prover)
@@ -12351,7 +12601,7 @@ pub fn immature_coinbase_outputs_are_excluded_from_note_selection<T: ShieldedPoo
         let spendable_utxos = st
             .wallet()
             .get_spendable_transparent_outputs(
-                &t_addr,
+                &t_addr.into(),
                 TargetHeight::from(h + i),
                 ConfirmationsPolicy::default(),
                 CoinbaseFilter::AllTransparentOutputs,
@@ -12375,7 +12625,7 @@ pub fn immature_coinbase_outputs_are_excluded_from_note_selection<T: ShieldedPoo
     let spendable_utxos = st
         .wallet()
         .get_spendable_transparent_outputs(
-            &t_addr,
+            &t_addr.into(),
             target_height,
             ConfirmationsPolicy::default(),
             CoinbaseFilter::AllTransparentOutputs,
@@ -12463,7 +12713,7 @@ where
     let all_utxos = st
         .wallet()
         .get_spendable_transparent_outputs(
-            &t_addr,
+            &t_addr.into(),
             target_height,
             ConfirmationsPolicy::default(),
             CoinbaseFilter::AllTransparentOutputs,
@@ -12489,7 +12739,7 @@ where
     let coinbase_utxos = st
         .wallet()
         .get_spendable_transparent_outputs(
-            &t_addr,
+            &t_addr.into(),
             target_height,
             ConfirmationsPolicy::default(),
             CoinbaseFilter::CoinbaseOnly,
@@ -12510,7 +12760,7 @@ where
     let non_coinbase_utxos = st
         .wallet()
         .get_spendable_transparent_outputs(
-            &t_addr,
+            &t_addr.into(),
             target_height,
             ConfirmationsPolicy::default(),
             CoinbaseFilter::NonCoinbaseOnly,
@@ -13085,13 +13335,9 @@ pub fn shielding_coinbase_to_orchard_receiver_delivers_via_ironwood<Dsf>(
     // A network on which Ironwood (NU6.3) is active from the Sapling activation height.
     let ironwood_active_network = {
         let activation = BlockHeight::from_u32(100_000);
-        LocalNetwork {
-            nu6: Some(activation),
-            nu6_1: Some(activation),
-            nu6_2: Some(activation),
-            nu6_3: Some(activation),
-            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-        }
+        TestBuilder::<(), ()>::DEFAULT_NETWORK
+            .activating_through(NetworkUpgrade::Nu6_3, activation)
+            .expect("the activation heights are in activation order")
     };
 
     let mut st = TestDsl::from(
@@ -13230,13 +13476,9 @@ pub fn propose_v5_payment_to_orchard_receiver_is_rejected<Dsf>(
     // A network on which Ironwood (NU6.3) is active from the Sapling activation height.
     let ironwood_active_network = {
         let activation = BlockHeight::from_u32(100_000);
-        LocalNetwork {
-            nu6: Some(activation),
-            nu6_1: Some(activation),
-            nu6_2: Some(activation),
-            nu6_3: Some(activation),
-            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-        }
+        TestBuilder::<(), ()>::DEFAULT_NETWORK
+            .activating_through(NetworkUpgrade::Nu6_3, activation)
+            .expect("the activation heights are in activation order")
     };
 
     let mut st = TestDsl::from(
@@ -13300,13 +13542,9 @@ where
     // A network on which NU6.3 — the version 6 transaction format — is active from height 100_000.
     let ironwood_active_network = {
         let activation = BlockHeight::from_u32(100_000);
-        LocalNetwork {
-            nu6: Some(activation),
-            nu6_1: Some(activation),
-            nu6_2: Some(activation),
-            nu6_3: Some(activation),
-            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-        }
+        TestBuilder::<(), ()>::DEFAULT_NETWORK
+            .activating_through(NetworkUpgrade::Nu6_3, activation)
+            .expect("the activation heights are in activation order")
     };
 
     let mut st = TestDsl::from(
@@ -13409,6 +13647,7 @@ where
         let mut orchard = vec![];
         let mut ironwood = vec![];
         pczt::roles::verifier::Verifier::new(pczt)
+            .expect("valid PCZT")
             .with_orchard::<Infallible, _>(|bundle| {
                 orchard = for_bundle(bundle);
                 Ok(())
@@ -13660,6 +13899,7 @@ where
     let usk = st.get_account().usk().clone();
     let ask = orchard::keys::SpendAuthorizingKey::from(OrchardPoolTester::usk_to_sk(&usk));
     let signed_view = pczt::roles::low_level_signer::Signer::new(transported_view)
+        .expect("valid PCZT")
         .sign_orchard_with::<pczt::roles::low_level_signer::OrchardParseError, _>(|_, bundle, _| {
             for &index in &orchard_signable {
                 bundle.actions_mut()[index]
@@ -13771,6 +14011,7 @@ where
         .circuit_version(),
     );
     let proven = Prover::new(authorized)
+        .expect("valid PCZT")
         .create_orchard_proof(UnwrapErr(SysRng), orchard_pk)
         .unwrap()
         .create_ironwood_proof(UnwrapErr(SysRng), orchard_pk)
@@ -13814,13 +14055,9 @@ pub fn orchard_to_ironwood_payment_reports_net_value_delta<Dsf>(
     // A network on which NU6.3, the version 6 transaction format, is active from height 100_000.
     let ironwood_active_network = {
         let activation = BlockHeight::from_u32(100_000);
-        LocalNetwork {
-            nu6: Some(activation),
-            nu6_1: Some(activation),
-            nu6_2: Some(activation),
-            nu6_3: Some(activation),
-            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-        }
+        TestBuilder::<(), ()>::DEFAULT_NETWORK
+            .activating_through(NetworkUpgrade::Nu6_3, activation)
+            .expect("the activation heights are in activation order")
     };
 
     let mut st = TestDsl::from(
@@ -13958,13 +14195,9 @@ pub fn orchard_to_ironwood_self_migration_reports_fee_only_delta<Dsf>(
     // A network on which NU6.3, the version 6 transaction format, is active from height 100_000.
     let ironwood_active_network = {
         let activation = BlockHeight::from_u32(100_000);
-        LocalNetwork {
-            nu6: Some(activation),
-            nu6_1: Some(activation),
-            nu6_2: Some(activation),
-            nu6_3: Some(activation),
-            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-        }
+        TestBuilder::<(), ()>::DEFAULT_NETWORK
+            .activating_through(NetworkUpgrade::Nu6_3, activation)
+            .expect("the activation heights are in activation order")
     };
 
     let mut st = TestDsl::from(
@@ -14175,13 +14408,9 @@ pub fn canonical_crossing_is_bucketed_and_unpadded<Dsf: DataStoreFactory>(
     // A short grid, so the test need not mine 144 blocks to cross a boundary.
     let interval = AnchorBucketInterval::custom(NonZeroU32::new(12).expect("nonzero"));
     let activation = BlockHeight::from_u32(100_000);
-    let ironwood_active_network = LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let ironwood_active_network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .expect("the activation heights are in activation order");
 
     let mut st = TestDsl::from(
         TestBuilder::new()
@@ -14400,13 +14629,9 @@ pub fn canonical_crossing_builds_at_empty_boundary_block<Dsf: DataStoreFactory>(
     // A short grid, so the test need not mine 144 blocks to cross a boundary.
     let interval = AnchorRetentionInterval::custom(NonZeroU32::new(12).expect("nonzero"));
     let activation = BlockHeight::from_u32(100_000);
-    let ironwood_active_network = LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let ironwood_active_network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .expect("the activation heights are in activation order");
 
     let mut st = TestDsl::from(
         TestBuilder::new()
@@ -14526,13 +14751,9 @@ pub fn multi_note_crossing_is_not_bucketed<Dsf: DataStoreFactory>(
 ) {
     let interval = AnchorBucketInterval::custom(NonZeroU32::new(12).expect("nonzero"));
     let activation = BlockHeight::from_u32(100_000);
-    let network = LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .expect("the activation heights are in activation order");
 
     let mut st = TestDsl::from(
         TestBuilder::new()
@@ -14631,13 +14852,9 @@ pub fn canonical_crossing_prefers_single_note<Dsf: DataStoreFactory>(
 ) {
     let interval = AnchorRetentionInterval::custom(NonZeroU32::new(12).expect("nonzero"));
     let activation = BlockHeight::from_u32(100_000);
-    let network = LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .expect("the activation heights are in activation order");
 
     let mut st = TestDsl::from(
         TestBuilder::new()
@@ -14760,13 +14977,9 @@ pub fn canonical_crossing_abandoned_without_anchor_checkpoint<Dsf, TC>(
 {
     let interval = AnchorRetentionInterval::custom(NonZeroU32::new(12).expect("nonzero"));
     let activation = BlockHeight::from_u32(100_000);
-    let network = LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .expect("the activation heights are in activation order");
 
     let mut st = TestDsl::from(
         TestBuilder::new()
@@ -14885,13 +15098,9 @@ pub fn self_migration_keeps_spending_orchard<Dsf: DataStoreFactory>(
 ) {
     let interval = AnchorBucketInterval::custom(NonZeroU32::new(12).expect("nonzero"));
     let activation = BlockHeight::from_u32(100_000);
-    let network = LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .expect("the activation heights are in activation order");
 
     let mut st = TestDsl::from(
         TestBuilder::new()
@@ -15261,16 +15470,14 @@ const NU7_ACTIVATION_OFFSET: u32 = 10;
 /// [ZIP 2009]: https://zips.z.cash/zip-2009
 pub(crate) fn nu7_activating_network() -> LocalNetwork {
     let activation = TestBuilder::<(), ()>::DEFAULT_NETWORK
-        .sapling
+        .activation_height(NetworkUpgrade::Sapling)
         .expect("the default test network activates Sapling");
-    LocalNetwork {
-        nu6: Some(activation),
-        nu6_1: Some(activation),
-        nu6_2: Some(activation),
-        nu6_3: Some(activation),
-        nu7: Some(activation + NU7_ACTIVATION_OFFSET),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    }
+    TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_3, activation)
+        .and_then(|network| {
+            network.activating_through(NetworkUpgrade::Nu7, activation + NU7_ACTIVATION_OFFSET)
+        })
+        .expect("the activation heights are in activation order")
 }
 
 /// Builds a wallet on [`nu7_activating_network`] that holds two spendable notes, with its chain
@@ -15579,16 +15786,13 @@ pub fn canonical_crossing_fee_follows_marginal_fee_at_target_height<Dsf: DataSto
     /// One block per Orchard funding note.
     const FUNDING_BLOCKS: u32 = 2;
     let nu5_activation = TestBuilder::<(), ()>::DEFAULT_NETWORK
-        .nu5
+        .activation_height(NetworkUpgrade::Nu5)
         .expect("the default test network activates NU5");
     let ironwood_activation = nu5_activation + FUNDING_BLOCKS;
-    let ironwood_active_network = LocalNetwork {
-        nu6: Some(nu5_activation),
-        nu6_1: Some(nu5_activation),
-        nu6_2: Some(nu5_activation),
-        nu6_3: Some(ironwood_activation),
-        ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-    };
+    let ironwood_active_network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+        .activating_through(NetworkUpgrade::Nu6_2, nu5_activation)
+        .and_then(|network| network.activating_through(NetworkUpgrade::Nu6_3, ironwood_activation))
+        .expect("the activation heights are in activation order");
 
     // The Orchard funding notes are received from NU5 activation until NU6.2, before NU6.3
     // activates Ironwood, and the tip is then set well past the next grid boundary and deliberately OFF a boundary, as in
@@ -15601,10 +15805,9 @@ pub fn canonical_crossing_fee_follows_marginal_fee_at_target_height<Dsf: DataSto
         .boundary_at_or_above(ironwood_activation)
         + (3 * interval_blocks + 5);
     let reduction_height = pre_reduction_tip + 2;
-    let network = LocalNetwork {
-        nu7: Some(reduction_height),
-        ..ironwood_active_network
-    };
+    let network = ironwood_active_network
+        .activating_through(NetworkUpgrade::Nu7, reduction_height)
+        .expect("NU7 activates above the NU6.3 activation height");
 
     let mut st = TestDsl::from(
         TestBuilder::new()

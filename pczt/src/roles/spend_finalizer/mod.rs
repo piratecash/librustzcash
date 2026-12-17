@@ -3,8 +3,14 @@
 //! - Combines partial transparent signatures into `script_sig`s.
 
 use ::transparent::sighash::SighashPolicy;
+#[cfg(feature = "unstable-pczt-v3")]
+use ::transparent::sighash::SighashType;
 
 use crate::Pczt;
+#[cfg(feature = "unstable-pczt-v3")]
+use crate::{ExtractError, ParsedPczt, PcztSighashData, precompute_sighash_data};
+#[cfg(feature = "unstable-pczt-v3")]
+use zcash_primitives::transaction::sighash::V7SignatureContext;
 
 pub struct SpendFinalizer {
     pczt: Pczt,
@@ -45,11 +51,92 @@ impl SpendFinalizer {
     /// Version 7 variant 0 transparent signatures support only `SIGHASH_ALL`. A policy
     /// that permits it is applied as [`SighashPolicy::ALL_ONLY`]; one that does not is
     /// applied as [`SighashPolicy::EMPTY`], so every input is refused.
+    ///
+    /// With `unstable-pczt-v3`, returns [`Error::InvalidPczt`] if the PCZT has PQ inputs
+    /// and a shielded delta outside the range that ZIP 248 permits for its pool.
     pub fn finalize_spends(self) -> Result<Pczt, Error> {
+        self.pczt.validate().map_err(Error::InvalidPczt)?;
         let Self {
             pczt,
             sighash_policy,
         } = self;
+
+        #[cfg(feature = "unstable-pczt-v3")]
+        if !pczt.transparent.pq_inputs.is_empty() {
+            // The signature digests of the PQ inputs commit to the value pool deltas.
+            pczt.validate_v7_shielded_deltas()
+                .map_err(Error::InvalidPczt)?;
+            if !crate::roles::v7_sighash_policy(sighash_policy).permits(SighashType::ALL) {
+                return Err(Error::TransparentFinalize(
+                    transparent::pczt::SpendFinalizerError::DisallowedSighashType(SighashType::ALL),
+                ));
+            }
+            let anchor_requirement =
+                crate::common::AnchorRequirement::for_pre_authorization(pczt.global.tx_version);
+            let ParsedPczt {
+                global,
+                mut transparent,
+                sapling,
+                orchard,
+                ironwood,
+                issue,
+                tx_data,
+                ..
+            } = pczt
+                .extract_tx_data(
+                    anchor_requirement,
+                    |t| {
+                        t.extract_effects()
+                            .map_err(ExtractError::TransparentExtract)
+                    },
+                    |s| {
+                        crate::extract_sapling_effects(s, anchor_requirement)
+                            .map_err(ExtractError::SaplingExtract)
+                    },
+                    |o| {
+                        crate::extract_orchard_effects(o, anchor_requirement)
+                            .map_err(ExtractError::OrchardExtract)
+                    },
+                    |i| {
+                        crate::extract_orchard_effects(i, anchor_requirement)
+                            .map_err(ExtractError::IronwoodExtract)
+                    },
+                    #[cfg(feature = "zsa")]
+                    |o| o.extract_effects().map_err(ExtractError::OrchardExtract),
+                    #[cfg(feature = "zsa")]
+                    |issue| Ok(issue.to_effects()),
+                )
+                .map_err(Error::Extract)?;
+            let data =
+                precompute_sighash_data(&global, tx_data, &transparent).map_err(Error::Extract)?;
+            let PcztSighashData::V7(data) = data else {
+                return Err(Error::UnsupportedPqTransaction);
+            };
+            let digests = (0..transparent.pq_inputs().len())
+                .map(|index| {
+                    data.signature_hash(&V7SignatureContext::Pq { index })
+                        .map(|digest| *digest.as_ref())
+                        .map_err(ExtractError::Sighash)
+                })
+                .collect::<Result<alloc::vec::Vec<_>, _>>()
+                .map_err(Error::Extract)?;
+            transparent
+                .finalize_pq_spends(&digests)
+                .map_err(Error::TransparentFinalize)?;
+            transparent
+                .finalize_spends_with_sighash_policy(crate::roles::v7_sighash_policy(
+                    sighash_policy,
+                ))
+                .map_err(Error::TransparentFinalize)?;
+            return Ok(Pczt {
+                global,
+                transparent: crate::transparent::Bundle::serialize_from(transparent),
+                sapling: sapling.reserialize(),
+                orchard: crate::orchard::Bundle::serialize_from(orchard),
+                ironwood: crate::orchard::Bundle::serialize_from(ironwood),
+                issue,
+            });
+        }
 
         let Pczt {
             global,
@@ -61,7 +148,7 @@ impl SpendFinalizer {
         } = pczt;
 
         // version 7 signs only `SIGHASH_ALL`.
-        let sighash_policy = if crate::is_v7_version(global.tx_version) {
+        let sighash_policy = if global.is_v7() {
             crate::roles::v7_sighash_policy(sighash_policy)
         } else {
             sighash_policy
@@ -86,7 +173,16 @@ impl SpendFinalizer {
 
 /// Errors that can occur while finalizing the spends of a PCZT.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
+    /// Transaction data cannot be extracted for PQ signature verification.
+    #[cfg(feature = "unstable-pczt-v3")]
+    Extract(crate::ExtractError),
+    /// PQ inputs require a version 7 transaction.
+    #[cfg(feature = "unstable-pczt-v3")]
+    UnsupportedPqTransaction,
+    /// The PCZT violates a transaction-wide invariant.
+    InvalidPczt(crate::ValidationError),
     TransparentFinalize(transparent::pczt::SpendFinalizerError),
     TransparentParse(transparent::pczt::ParseError),
 }
@@ -101,6 +197,7 @@ mod v7_policy_tests {
     use ::transparent::sighash::{SighashPolicy, SighashType};
     use ripemd::Ripemd160;
     use sha2::{Digest, Sha256};
+    use zcash_protocol::consensus::{BlockHeight, BranchId};
 
     use super::{Error, SpendFinalizer};
     use crate::{Pczt, roles::creator::Creator, transparent};
@@ -119,7 +216,7 @@ mod v7_policy_tests {
         let mut signature = vec![0xab; 64];
         signature.push(sighash_type.encode());
 
-        let mut pczt = Creator::new_v7(100, 133, None, None)
+        let mut pczt = Creator::new_v7(BranchId::Nu8, BlockHeight::from_u32(100), 133)
             .unwrap()
             .build()
             .unwrap();
@@ -199,6 +296,134 @@ mod v7_policy_tests {
             assert!(pczt.transparent.inputs[0].script_sig.is_some());
         }
     }
+
+    #[test]
+    fn v7_spend_finalizer_reports_invalid_flags_as_invalid_pczt() {
+        for flags in 0..=u8::MAX {
+            let mut pczt = pczt_with_input(SighashType::ALL);
+            pczt.global.tx_modifiable = flags;
+            let result = SpendFinalizer::new(pczt).finalize_spends();
+            if flags & !crate::common::MODIFIABLE_FLAGS == 0 {
+                assert!(result.is_ok());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(Error::InvalidPczt(crate::ValidationError::InvalidFlags))
+                ));
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "unstable-pczt-v3", feature = "signer"))]
+mod pq_policy_tests {
+    use alloc::collections::BTreeMap;
+
+    use ::transparent::{
+        bundle::pq::{Commitment, SIGNING_CONTEXT, bonsai},
+        sighash::{SighashPolicy, SighashType},
+    };
+    use zcash_protocol::{
+        PoolType,
+        consensus::{BlockHeight, BranchId},
+    };
+    use zpq_blake2_160::{KeyMode, SigningKey};
+
+    use super::{Error, SpendFinalizer};
+    use crate::{
+        ValidationError,
+        orchard::testing::dummy_action,
+        roles::{creator::Creator, signer::Signer},
+        transparent::PqInput,
+    };
+
+    #[test]
+    fn pq_finalization_rejects_a_negative_v7_shielded_delta() {
+        let mut pczt = Creator::new_v7(BranchId::Nu8, BlockHeight::from_u32(0), 133)
+            .unwrap()
+            .build()
+            .unwrap();
+        pczt.transparent.pq_inputs.push(PqInput {
+            prevout_txid: [1; 32],
+            prevout_index: 0,
+            sequence: None,
+            required_time_lock_time: None,
+            required_height_lock_time: None,
+            input_script: None,
+            value: 0,
+            format: 0,
+            scheme: 1,
+            commitment: [2; 32],
+            body: None,
+            partial_signatures: BTreeMap::new(),
+            key_origins: BTreeMap::new(),
+            proprietary: BTreeMap::new(),
+        });
+        pczt.orchard.actions.push(dummy_action());
+        pczt.orchard.value_sum = (1, true);
+        assert!(matches!(
+            SpendFinalizer::new(pczt).finalize_spends(),
+            Err(Error::InvalidPczt(
+                ValidationError::NegativeShieldedBalance(PoolType::ORCHARD)
+            ))
+        ));
+    }
+
+    #[test]
+    fn pq_finalization_respects_sighash_policy() {
+        let key = SigningKey::from_seed(KeyMode::Regular, &mut [3; 40], [4; 20]);
+        let body = bonsai::PublicKey::from_array(key.public_key()).single_key_body();
+        let mut pczt = Creator::new_v7(BranchId::Nu8, BlockHeight::from_u32(0), 133)
+            .unwrap()
+            .build()
+            .unwrap();
+        pczt.transparent.pq_inputs.push(PqInput {
+            prevout_txid: [1; 32],
+            prevout_index: 0,
+            sequence: None,
+            required_time_lock_time: None,
+            required_height_lock_time: None,
+            input_script: None,
+            value: 0,
+            format: 0,
+            scheme: 1,
+            commitment: *Commitment::from_body(&body).as_bytes(),
+            body: Some(body.to_vec()),
+            partial_signatures: BTreeMap::new(),
+            key_origins: BTreeMap::new(),
+            proprietary: BTreeMap::new(),
+        });
+        let digest = Signer::new(pczt.clone()).unwrap().pq_sighash(0).unwrap();
+        let signature = key.sign(&digest, SIGNING_CONTEXT).unwrap();
+        pczt.transparent.pq_inputs[0]
+            .partial_signatures
+            .insert(key.public_key(), signature);
+        for policy in [
+            SighashPolicy::EMPTY,
+            SighashPolicy::EMPTY.permitting(SighashType::NONE),
+        ] {
+            assert!(matches!(
+                SpendFinalizer::new(pczt.clone())
+                    .with_sighash_policy(policy)
+                    .finalize_spends(),
+                Err(Error::TransparentFinalize(
+                    ::transparent::pczt::SpendFinalizerError::DisallowedSighashType(
+                        SighashType::ALL
+                    )
+                ))
+            ));
+        }
+        assert!(
+            SpendFinalizer::new(pczt)
+                .with_sighash_policy(SighashPolicy::ANY)
+                .finalize_spends()
+                .unwrap()
+                .transparent
+                .pq_inputs[0]
+                .input_script
+                .is_some()
+        );
+    }
 }
 
 /// Finalizing spends sets only authorizing data, so it must not change the lock time of
@@ -210,13 +435,19 @@ mod lock_time_tests {
     use ::transparent::sighash::SighashType;
     use ripemd::Ripemd160;
     use sha2::{Digest, Sha256};
-    use zcash_protocol::consensus::BranchId;
+    use zcash_protocol::{
+        consensus::{BlockHeight, BranchId},
+        value::Zatoshis,
+    };
 
     use super::SpendFinalizer;
     use crate::{Pczt, roles::creator::Creator, transparent};
 
     /// A block height that the input requires as the transaction's lock time.
     const REQUIRED_HEIGHT: u32 = 1_000;
+    /// The values of the input and output in the lock-time fixture.
+    const INPUT_VALUE: Zatoshis = Zatoshis::const_from_u64(1_000);
+    const OUTPUT_VALUE: Zatoshis = Zatoshis::const_from_u64(500);
 
     /// Adds to `pczt` one P2PKH input that carries a partial signature and requires the
     /// lock time `REQUIRED_HEIGHT`, and one output.
@@ -240,7 +471,7 @@ mod lock_time_tests {
             required_time_lock_time: None,
             required_height_lock_time: Some(REQUIRED_HEIGHT),
             script_sig: None,
-            value: 1_000,
+            value: INPUT_VALUE.into_u64(),
             script_pubkey,
             redeem_script: None,
             partial_signatures: BTreeMap::from([(pubkey, signature)]),
@@ -253,13 +484,17 @@ mod lock_time_tests {
             proprietary: BTreeMap::new(),
         });
         pczt.transparent.outputs.push(transparent::Output {
-            value: 500,
+            value: OUTPUT_VALUE.into_u64(),
             script_pubkey: vec![0x51],
             redeem_script: None,
             bip32_derivation: BTreeMap::new(),
             user_address: None,
             proprietary: BTreeMap::new(),
         });
+        #[cfg(feature = "unstable-pczt-v3")]
+        if pczt.global.is_v7() {
+            pczt.global.fee = Some((INPUT_VALUE - OUTPUT_VALUE).unwrap());
+        }
         pczt
     }
 
@@ -275,7 +510,7 @@ mod lock_time_tests {
             .unwrap()
             .build()
             .unwrap();
-        let v7 = Creator::new_v7(0, 133, None, None)
+        let v7 = Creator::new_v7(BranchId::Nu8, BlockHeight::from_u32(0), 133)
             .unwrap()
             .build()
             .unwrap();

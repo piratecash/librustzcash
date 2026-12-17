@@ -117,6 +117,7 @@ pub(crate) fn get_full_viewing_key<P: consensus::Parameters>(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::wallet::tests::transparent_requests::check_transparent_only_issuance;
     use std::{
         collections::{BTreeMap, HashMap},
         convert::Infallible,
@@ -135,7 +136,8 @@ pub(crate) mod tests {
     use zcash_address::unified::{Encoding as _, Fvk, Ivk, Revision, Ufvk, Uitem, Uivk};
     use zcash_client_backend::{
         data_api::{
-            Account as _, AccountBirthday, AccountPurpose, AccountSource, WalletRead, WalletWrite,
+            Account as _, AccountBirthday, AccountPurpose, AccountSource, TransactionExpiry,
+            WalletRead, WalletWrite,
             chain::ChainState,
             error::Error,
             testing::{
@@ -154,11 +156,13 @@ pub(crate) mod tests {
         },
         proposal::Proposal,
         wallet::{
-            Exposure, TransparentAddressMetadata, TransparentAddressSource, WalletTransparentOutput,
+            Exposure, GapMetadata, TransparentAddressMetadata, TransparentAddressSource,
+            WalletTransparentOutput,
         },
     };
     use zcash_keys::keys::transparent::{
         NonHardenedChildIndex, TransparentKeyScope,
+        window::SETTLEMENT_DEPTH,
         zip48::{self, AccountPrivKey},
     };
     use zcash_keys::{
@@ -206,26 +210,33 @@ pub(crate) mod tests {
     };
 
     #[cfg(feature = "transparent-key-import")]
-    use zcash_client_backend::data_api::{
-        CoinbaseFilter, InputSource as _, MaxSpendMode, TargetValue, locking::LockedInputPolicy,
-        wallet::input_selection::LockFilter,
+    use {
+        zcash_client_backend::data_api::{
+            CoinbaseFilter, InputSource as _, MaxSpendMode, TargetValue,
+            locking::LockedInputPolicy, wallet::input_selection::LockFilter,
+        },
+        zcash_primitives::transaction::fees::transparent::{InputView as _, sighash_info_size},
     };
 
     #[cfg(feature = "pczt-tests")]
     use {
         crate::testing::db::test_rng,
         ::transparent::{
-            pczt::{Bip32Derivation, SignatureStatus},
+            bundle::pq,
+            pczt::{Bip32Derivation, Bundle as PcztBundle, PqOutput, SignatureStatus},
             sighash::{SighashPolicy, SighashType, SignableInput as TransparentSignableInput},
         },
         bip32::ChildNumber,
         pczt::roles::{
-            combiner::Combiner, prover::Prover, signer::Signer, spend_finalizer::SpendFinalizer,
-            tx_extractor::TransactionExtractor, updater::Updater, verifier::Verifier,
+            combiner::Combiner, creator::Creator, prover::Prover, signer::Signer,
+            spend_finalizer::SpendFinalizer, tx_extractor::TransactionExtractor, updater::Updater,
+            verifier::Verifier,
         },
+        zcash_address::unified::{Address as EncodedUa, PqP2shReceiver, PqScheme, Receiver},
         zcash_client_backend::{
             data_api::{
                 error::PcztError,
+                testing::transparent::settle_payment_at,
                 wallet::{
                     Zip48AccountAddress, Zip48OutputRecipient, add_zip48_cosigner_derivations,
                     expose_pczt_change,
@@ -236,6 +247,7 @@ pub(crate) mod tests {
         zcash_keys::keys::transparent::{extract_zip_48_fields, zip48::CosignerDerivationError},
         zcash_primitives::transaction::{
             Transaction,
+            builder::PcztParts,
             sighash::{PrecomputedSighashData, SignableInput},
         },
         zcash_proofs::prover::LocalTxProver,
@@ -365,7 +377,7 @@ pub(crate) mod tests {
             .with_data_store_factory(TestDbFactory::default())
             .build();
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(st.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
         (st, birthday)
@@ -449,16 +461,16 @@ pub(crate) mod tests {
             .wallet()
             .get_transparent_receivers(account.id(), true, true)
             .unwrap();
-        assert_matches!(receivers.get(&external_0), Some(m) if is_external_0(m.source()));
+        assert_matches!(receivers.get(&external_0.into()), Some(m) if is_external_0(m.source()));
         assert_matches!(
-            st.wallet().get_transparent_address_metadata(account.id(), &external_0),
+            st.wallet().get_transparent_address_metadata(account.id(), &external_0.into()),
             Ok(Some(m)) if is_external_0(m.source())
         );
     }
 
     /// Returns the addresses of the given account's transparent receivers in `scope`, by index.
     fn receivers_in_scope(
-        receivers: &HashMap<TransparentAddress, TransparentAddressMetadata>,
+        receivers: &HashMap<TransparentReceiver, TransparentAddressMetadata>,
         scope: zip32::Scope,
     ) -> BTreeMap<NonHardenedChildIndex, TransparentAddress> {
         receivers
@@ -467,7 +479,7 @@ pub(crate) mod tests {
                 TransparentAddressSource::Zip48 {
                     scope: s,
                     address_index,
-                } if *s == scope => Some((*address_index, *addr)),
+                } if *s == scope => addr.legacy().copied().map(|addr| (*address_index, addr)),
                 _ => None,
             })
             .collect()
@@ -534,8 +546,16 @@ pub(crate) mod tests {
 
         let (external, internal) = zip48_receivers(&st, account.id());
         for (scope, addresses, limit) in [
-            (zip32::Scope::External, &external, gap_limits.external()),
-            (zip32::Scope::Internal, &internal, gap_limits.internal()),
+            (
+                zip32::Scope::External,
+                &external,
+                gap_limits.external().get(),
+            ),
+            (
+                zip32::Scope::Internal,
+                &internal,
+                gap_limits.internal().get(),
+            ),
         ] {
             assert_eq!(addresses.len(), usize::try_from(limit).unwrap());
             for (index, address) in addresses {
@@ -580,7 +600,7 @@ pub(crate) mod tests {
             .with_block_cache(BlockCache::new())
             .build();
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(st.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
         let fvk = testnet_2_of_3_fvk();
@@ -613,7 +633,7 @@ pub(crate) mod tests {
             .unwrap();
         for address in [&external_0, &internal_0] {
             assert_matches!(
-                balances.get(address),
+                balances.get(&(*address).into()),
                 Some((_, balance)) if balance.spendable_value() == RECEIVED_VALUE
             );
         }
@@ -629,7 +649,7 @@ pub(crate) mod tests {
             (RECEIVED_VALUE + RECEIVED_VALUE).unwrap()
         );
         assert_matches!(
-            st.wallet().get_transparent_address_metadata(account.id(), &internal_0),
+            st.wallet().get_transparent_address_metadata(account.id(), &internal_0.into()),
             Ok(Some(m)) if matches!(
                 m.source(),
                 TransparentAddressSource::Zip48 { scope: zip32::Scope::Internal, address_index }
@@ -639,15 +659,23 @@ pub(crate) mod tests {
 
         // Receiving at the last address of each window extends it by a full gap limit.
         let (external, internal) = zip48_receivers(&st, account.id());
-        let external_last = last_index(gap_limits.external());
-        let internal_last = last_index(gap_limits.internal());
+        let external_last = last_index(gap_limits.external().get());
+        let internal_last = last_index(gap_limits.internal().get());
         receive(&mut st, &external[&external_last], EXTERNAL_LAST_OUTPOINT);
         receive(&mut st, &internal[&internal_last], INTERNAL_LAST_OUTPOINT);
 
         let (external, internal) = zip48_receivers(&st, account.id());
         for (scope, addresses, limit) in [
-            (zip32::Scope::External, &external, gap_limits.external()),
-            (zip32::Scope::Internal, &internal, gap_limits.internal()),
+            (
+                zip32::Scope::External,
+                &external,
+                gap_limits.external().get(),
+            ),
+            (
+                zip32::Scope::Internal,
+                &internal,
+                gap_limits.internal().get(),
+            ),
         ] {
             let extended = EXTENDED_WINDOWS * limit;
             assert_eq!(addresses.len(), usize::try_from(extended).unwrap());
@@ -669,7 +697,7 @@ pub(crate) mod tests {
             .with_block_cache(BlockCache::new())
             .build();
         let birthday = AccountBirthday::from_parts(
-            ChainState::empty(st.network().sapling.unwrap() - 1, BlockHash([0; 32])),
+            ChainState::empty(st.sapling_activation_height() - 1, BlockHash([0; 32])),
             None,
         );
         let fvk = testnet_2_of_3_fvk();
@@ -679,7 +707,7 @@ pub(crate) mod tests {
             .unwrap();
         let account = account.id();
         let gap_limits = KeysGapLimits::default();
-        let external_last = last_index(gap_limits.external());
+        let external_last = last_index(gap_limits.external().get());
         let address = fvk.derive_address(zip32::Scope::External, external_last).0;
 
         // Scan a block paying someone else, so that the wallet knows the chain tip.
@@ -743,11 +771,11 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_matches!(
-            balances.get(&address),
+            balances.get(&address.into()),
             Some((_, balance)) if balance.total() == RECEIVED_VALUE
         );
         let (external, _) = zip48_receivers(&st, account);
-        let extended = EXTENDED_WINDOWS * gap_limits.external();
+        let extended = EXTENDED_WINDOWS * gap_limits.external().get();
         assert_eq!(external.len(), usize::try_from(extended).unwrap());
     }
 
@@ -819,6 +847,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn zip48_next_available_address_for_a_request_that_allows_transparent() {
+        let (mut st, birthday) = test_state();
+        let fvk = testnet_2_of_3_fvk();
+        let account = st
+            .wallet_mut()
+            .import_account_zip48("multisig", &fvk, &birthday, None)
+            .unwrap();
+        st.wallet_mut().update_chain_tip(birthday.height()).unwrap();
+
+        let allows_transparent = UnifiedAddressRequest::unsafe_custom(
+            ReceiverRequirement::Allow,
+            ReceiverRequirement::Omit,
+            ReceiverRequirement::Allow,
+        );
+        let mut indices = vec![];
+        for request in [UnifiedAddressRequest::ALLOW_ALL, allows_transparent] {
+            let (ua, index) = assert_matches!(
+                st.wallet_mut().get_next_available_address(account.id(), request),
+                Ok(Some(found)) => found
+            );
+            let child_index = NonHardenedChildIndex::try_from(index).unwrap();
+            let expected = fvk.derive_address(zip32::Scope::External, child_index).0;
+            assert_eq!(
+                ua.transparent().and_then(TransparentReceiver::legacy),
+                Some(&expected)
+            );
+            indices.push(child_index);
+        }
+
+        // Each call exposes the address it returns, so the second is at a later index.
+        assert!(indices[0] < indices[1]);
+    }
+
+    #[test]
     fn zip48_internal_address_reservation() {
         let (mut st, birthday) = test_state();
         let fvk = testnet_2_of_3_fvk();
@@ -827,7 +889,7 @@ pub(crate) mod tests {
             .import_account_zip48("multisig", &fvk, &birthday, None)
             .unwrap();
         st.wallet_mut().update_chain_tip(birthday.height()).unwrap();
-        let internal_limit = KeysGapLimits::default().internal();
+        let internal_limit = KeysGapLimits::default().internal().get();
 
         // The whole internal window can be reserved, in index order.
         let reserved = st
@@ -835,6 +897,7 @@ pub(crate) mod tests {
             .reserve_next_n_internal_addresses(
                 account.id(),
                 usize::try_from(internal_limit).unwrap(),
+                TransactionExpiry::NEVER,
             )
             .unwrap();
         for (expected_index, (address, meta)) in (0..internal_limit).map(child_index).zip(&reserved)
@@ -854,20 +917,33 @@ pub(crate) mod tests {
             Some(testnet_address(TESTNET_INTERNAL_ADDRESS_0))
         );
         assert_matches!(
-            st.wallet_mut()
-                .reserve_next_n_internal_addresses(account.id(), SINGLE_ADDRESS),
+            st.wallet_mut().reserve_next_n_internal_addresses(
+                account.id(),
+                SINGLE_ADDRESS,
+                TransactionExpiry::NEVER
+            ),
             Err(SqliteClientError::ReachedGapLimit(
                 TransparentKeyScope::INTERNAL,
                 _
             ))
         );
 
-        // An output received at the last reserved address advances the window.
+        // An output received at the last reserved address advances the window once it has
+        // SETTLEMENT_DEPTH confirmations. This wallet has no block cache, so the test moves the
+        // chain tip.
         let (last_address, _) = reserved.last().unwrap();
+        let received_at = st.wallet().chain_height().unwrap().unwrap();
         receive(&mut st, last_address, INTERNAL_LAST_OUTPOINT);
+        st.wallet_mut()
+            .update_chain_tip(received_at + (SETTLEMENT_DEPTH - 1))
+            .unwrap();
         assert_matches!(
             st.wallet_mut()
-                .reserve_next_n_internal_addresses(account.id(), SINGLE_ADDRESS)
+                .reserve_next_n_internal_addresses(
+                    account.id(),
+                    SINGLE_ADDRESS,
+                    TransactionExpiry::NEVER,
+                )
                 .as_deref(),
             Ok([(_, meta)]) if matches!(
                 meta.source(),
@@ -881,14 +957,14 @@ pub(crate) mod tests {
     fn expose_internal_addresses_beyond_the_gap_window() {
         let fvk = testnet_2_of_3_fvk();
         let (mut st, account) = funded_zip48_account(&fvk);
-        let internal_limit = KeysGapLimits::default().internal();
+        let internal_limit = KeysGapLimits::default().internal().get();
         let internal = |index| fvk.derive_address(zip32::Scope::Internal, index).0;
         let beyond_window = child_index(internal_limit + 2);
         // One gap limit beyond the tracked addresses once `beyond_window` is.
         let beyond_search = child_index(beyond_window.index() + internal_limit + 1);
         assert_matches!(
             st.wallet()
-                .get_transparent_address_metadata(account, &internal(beyond_window)),
+                .get_transparent_address_metadata(account, &internal(beyond_window).into()),
             Ok(None)
         );
 
@@ -912,7 +988,7 @@ pub(crate) mod tests {
             let addresses = [addresses, foreign.to_vec()].concat();
             assert_eq!(
                 st.wallet_mut()
-                    .expose_internal_addresses(account, &addresses)
+                    .expose_internal_addresses(account, &addresses, TransactionExpiry::NEVER)
                     .unwrap(),
                 [Some(recognized), None, None, None]
             );
@@ -921,38 +997,41 @@ pub(crate) mod tests {
         // Both recognized addresses are exposed, and so are not reserved for other change.
         for index in [beyond_window, NonHardenedChildIndex::ZERO] {
             assert_matches!(
-                st.wallet().get_transparent_address_metadata(account, &internal(index)),
+                st.wallet().get_transparent_address_metadata(account, &internal(index).into()),
                 Ok(Some(meta)) if matches!(meta.exposure(), Exposure::Exposed { .. })
                     && meta.address_index() == Some(index)
             );
         }
         assert_matches!(
             st.wallet_mut()
-                .reserve_next_n_internal_addresses(account, SINGLE_ADDRESS)
+                .reserve_next_n_internal_addresses(
+                    account,
+                    SINGLE_ADDRESS,
+                    TransactionExpiry::NEVER,
+                )
                 .as_deref(),
             Ok([(address, _)]) if *address == internal(child_index(1))
         );
         // The addresses between the window and the one recognized beyond it are tracked.
         assert_matches!(
             st.wallet()
-                .get_transparent_address_metadata(account, &internal(child_index(internal_limit))),
+                .get_transparent_address_metadata(account, &internal(child_index(internal_limit)).into()),
             Ok(Some(meta)) if meta.exposure() == Exposure::Unknown
         );
         assert_matches!(
             st.wallet()
-                .get_transparent_address_metadata(account, &internal(beyond_search)),
+                .get_transparent_address_metadata(account, &internal(beyond_search).into()),
             Ok(None)
         );
     }
 
     #[test]
-    fn expose_internal_addresses_fills_the_gap_after_a_used_address() {
+    fn expose_internal_addresses_beyond_the_gap_does_not_move_the_gap_start() {
         let fvk = testnet_2_of_3_fvk();
         let (mut st, account) = funded_zip48_account(&fvk);
-        let internal_limit = KeysGapLimits::default().internal();
+        let internal_limit = KeysGapLimits::default().internal().get();
         let internal = |index| fvk.derive_address(zip32::Scope::Internal, index).0;
         let used = child_index(internal_limit + 2);
-        let gap_end = child_index(used.index() + internal_limit);
 
         // The wallet stored a mined transaction that paid `used` before it tracked `used`, as a
         // cosigner's wallet does when the coordinator allocated that change address.
@@ -975,26 +1054,34 @@ pub(crate) mod tests {
 
         assert_eq!(
             st.wallet_mut()
-                .expose_internal_addresses(account, &[internal(used)])
+                .expose_internal_addresses(account, &[internal(used)], TransactionExpiry::NEVER)
                 .unwrap(),
             [Some(used)]
         );
+        // `used` lies after the last index of the window, which starts at 0.
+        assert_matches!(
+            st.wallet().get_transparent_address_metadata(account, &internal(used).into()),
+            Ok(Some(meta)) if matches!(
+                meta.exposure(),
+                Exposure::Exposed {
+                    gap_metadata: GapMetadata::BeyondGap { gap_limit },
+                    ..
+                } if gap_limit == internal_limit
+            )
+        );
 
-        // `used` received an output, so the wallet tracks a full gap limit of addresses after
-        // it, and no address further away.
-        for index in [child_index(used.index() + 1), gap_end] {
+        // The wallet recognizes, tracks and exposes `used`. The indices below `used` are unused
+        // and number at least the internal gap limit, so, as BIP 44 specifies, the gap start
+        // stays at 0 and the wallet tracks no address after `used`.
+        for offset in [1, internal_limit, internal_limit + 1] {
             assert_matches!(
-                st.wallet().get_transparent_address_metadata(account, &internal(index)),
-                Ok(Some(meta)) if meta.exposure() == Exposure::Unknown
+                st.wallet().get_transparent_address_metadata(
+                    account,
+                    &internal(child_index(used.index() + offset)).into()
+                ),
+                Ok(None)
             );
         }
-        assert_matches!(
-            st.wallet().get_transparent_address_metadata(
-                account,
-                &internal(child_index(gap_end.index() + 1))
-            ),
-            Ok(None)
-        );
     }
 
     #[test]
@@ -1002,7 +1089,7 @@ pub(crate) mod tests {
         let fvk = testnet_2_of_3_fvk();
         let (mut st, account) = funded_zip48_account(&fvk);
         let internal = |index| fvk.derive_address(zip32::Scope::Internal, index).0;
-        let beyond_window = child_index(KeysGapLimits::default().internal());
+        let beyond_window = child_index(KeysGapLimits::default().internal().get());
 
         for addresses in [
             [
@@ -1015,8 +1102,11 @@ pub(crate) mod tests {
             ],
         ] {
             assert_matches!(
-                st.wallet_mut()
-                    .expose_internal_addresses(account, &addresses),
+                st.wallet_mut().expose_internal_addresses(
+                    account,
+                    &addresses,
+                    TransactionExpiry::NEVER
+                ),
                 Err(SqliteClientError::MultipleChangeAddresses)
             );
         }
@@ -1024,12 +1114,12 @@ pub(crate) mod tests {
         // Nothing was exposed or tracked.
         assert_matches!(
             st.wallet()
-                .get_transparent_address_metadata(account, &internal(NonHardenedChildIndex::ZERO)),
+                .get_transparent_address_metadata(account, &internal(NonHardenedChildIndex::ZERO).into()),
             Ok(Some(meta)) if meta.exposure() == Exposure::Unknown
         );
         assert_matches!(
             st.wallet()
-                .get_transparent_address_metadata(account, &internal(beyond_window)),
+                .get_transparent_address_metadata(account, &internal(beyond_window).into()),
             Ok(None)
         );
     }
@@ -1041,7 +1131,7 @@ pub(crate) mod tests {
         let beyond_window = fvk
             .derive_address(
                 zip32::Scope::Internal,
-                child_index(KeysGapLimits::default().internal()),
+                child_index(KeysGapLimits::default().internal().get()),
             )
             .0;
         st.wallet()
@@ -1055,14 +1145,17 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_matches!(
-            st.wallet_mut()
-                .expose_internal_addresses(account, &[beyond_window]),
+            st.wallet_mut().expose_internal_addresses(
+                account,
+                &[beyond_window],
+                TransactionExpiry::NEVER
+            ),
             Err(SqliteClientError::DbError(_))
         );
         // The address that was generated before the failure is not tracked.
         assert_matches!(
             st.wallet()
-                .get_transparent_address_metadata(account, &beyond_window),
+                .get_transparent_address_metadata(account, &beyond_window.into()),
             Ok(None)
         );
     }
@@ -1076,8 +1169,11 @@ pub(crate) mod tests {
             .unwrap();
 
         assert_matches!(
-            st.wallet_mut()
-                .reserve_next_n_ephemeral_addresses(account.id(), SINGLE_ADDRESS),
+            st.wallet_mut().reserve_next_n_ephemeral_addresses(
+                account.id(),
+                SINGLE_ADDRESS,
+                TransactionExpiry::NEVER
+            ),
             Err(SqliteClientError::AddressGeneration(
                 AddressGenerationError::UnsupportedTransparentKeyScope(
                     TransparentKeyScope::EPHEMERAL
@@ -1214,7 +1310,7 @@ pub(crate) mod tests {
         let lock_filter = LockFilter::Policy(&LockedInputPolicy::Exclude);
         assert_matches!(
             st.wallet().get_spendable_transparent_outputs_for_addresses(
-                &[address],
+                &[address.into()],
                 target_height,
                 ConfirmationsPolicy::MIN,
                 CoinbaseFilter::AllTransparentOutputs,
@@ -1226,6 +1322,7 @@ pub(crate) mod tests {
             st.wallet().select_spendable_transparent_outputs(
                 account,
                 target_height,
+                TxVersion::suggested_for_height(st.network(), BlockHeight::from(target_height)),
                 ConfirmationsPolicy::MIN,
                 CoinbaseFilter::AllTransparentOutputs,
                 None,
@@ -1267,7 +1364,7 @@ pub(crate) mod tests {
             .take(FUNDING_OUTPOINTS.len())
             .map(|index| {
                 let redeem_script = fvk.derive_address(zip32::Scope::External, index).1;
-                InputSize::Known(p2sh_input_serialized_len(&redeem_script.weaken()).unwrap())
+                InputSize::Legacy(p2sh_input_serialized_len(&redeem_script.weaken()).unwrap())
             });
         let change_address = fvk
             .derive_address(zip32::Scope::Internal, NonHardenedChildIndex::ZERO)
@@ -1292,6 +1389,115 @@ pub(crate) mod tests {
                 ((funded - payment_value).unwrap() - expected_fee).unwrap()
             )]
         );
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-key-import")]
+    fn zip48_gather_preserves_legacy_size_and_applies_v7_overhead() {
+        let fvk = testnet_2_of_3_fvk();
+        let (st, account) = funded_zip48_account_on(&fvk, nu8_network());
+        let target_height = TargetHeight::from(st.wallet().chain_height().unwrap().unwrap() + 1);
+        let outputs = st
+            .wallet()
+            .select_spendable_transparent_outputs(
+                account,
+                target_height,
+                TxVersion::V7,
+                ConfirmationsPolicy::MIN,
+                CoinbaseFilter::AllTransparentOutputs,
+                None,
+                TargetValue::AllFunds(MaxSpendMode::MaxSpendable),
+                usize::MAX,
+                &StandardFeeRule::Zip317,
+                LockFilter::Policy(&LockedInputPolicy::Exclude),
+            )
+            .unwrap();
+        assert_eq!(outputs.len(), FUNDING_OUTPOINTS.len());
+        for (index, output) in outputs.iter().enumerate() {
+            let legacy_size = p2sh_input_serialized_len(
+                &fvk.derive_address(
+                    zip32::Scope::External,
+                    child_index(u32::try_from(index).unwrap()),
+                )
+                .1
+                .weaken(),
+            )
+            .unwrap();
+            assert_eq!(
+                output.serialized_size(TxVersion::V6),
+                InputSize::Legacy(legacy_size)
+            );
+            assert_eq!(
+                output.serialized_size(TxVersion::V7),
+                InputSize::Legacy(legacy_size + sighash_info_size(TxVersion::V7))
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "transparent-key-import")]
+    fn zip48_gather_stops_at_the_target_for_the_transaction_version() {
+        // Eight 2-of-3 inputs cost 15 input actions at their size in version 6 and 16 at their
+        // size in v7. A target of the value of eight inputs less the fee of 15 actions is met by
+        // eight inputs for v6, and needs a ninth for v7.
+        const SPENT_INPUTS: u64 = 8;
+        const V6_INPUT_ACTIONS: u64 = 15;
+        let funded_inputs = usize::try_from(SPENT_INPUTS).unwrap() + 1;
+
+        let fvk = testnet_2_of_3_fvk();
+        let (mut st, account) = funded_zip48_account_on(&fvk, nu8_network());
+        let address = fvk.derive_address(zip32::Scope::External, child_index(0));
+        for n in FUNDING_OUTPOINTS.len()..funded_inputs {
+            receive(
+                &mut st,
+                &address.0,
+                OutPoint::new([u8::try_from(n).unwrap(); 32], 1),
+            );
+        }
+        let target_height = TargetHeight::from(st.wallet().chain_height().unwrap().unwrap() + 1);
+        let height = BlockHeight::from(target_height);
+        assert!(st.network().is_nu_active(NetworkUpgrade::Nu8, height));
+
+        // The input sizes put the two versions on either side of an action boundary.
+        let legacy_size = p2sh_input_serialized_len(&address.1.weaken()).unwrap();
+        let actions = |input_size: usize| {
+            (usize::try_from(SPENT_INPUTS).unwrap() * input_size)
+                .div_ceil(zip317::REVISION_3_INPUT_BYTES_PER_ACTION)
+        };
+        assert_eq!(
+            actions(legacy_size),
+            usize::try_from(V6_INPUT_ACTIONS).unwrap()
+        );
+        assert_eq!(
+            actions(legacy_size + sighash_info_size(TxVersion::V7)),
+            usize::try_from(V6_INPUT_ACTIONS).unwrap() + 1
+        );
+
+        let target = ((RECEIVED_VALUE * SPENT_INPUTS).unwrap()
+            - (zip317::marginal_fee(st.network(), height) * V6_INPUT_ACTIONS).unwrap())
+        .unwrap();
+        let gather = |version| {
+            st.wallet()
+                .select_spendable_transparent_outputs(
+                    account,
+                    target_height,
+                    version,
+                    ConfirmationsPolicy::MIN,
+                    CoinbaseFilter::AllTransparentOutputs,
+                    None,
+                    TargetValue::AtLeast(target),
+                    usize::MAX,
+                    &StandardFeeRule::Zip317,
+                    LockFilter::Policy(&LockedInputPolicy::Exclude),
+                )
+                .unwrap()
+                .len()
+        };
+        assert_eq!(
+            gather(TxVersion::V6),
+            usize::try_from(SPENT_INPUTS).unwrap()
+        );
+        assert_eq!(gather(TxVersion::V7), funded_inputs);
     }
 
     /// Returns the full viewing key of a 2-of-3 multisig that the wallets of the tests do not
@@ -1348,7 +1554,7 @@ pub(crate) mod tests {
         .unwrap();
 
         let step = proposal.steps().first();
-        let input_size = InputSize::Known(
+        let input_size = InputSize::Legacy(
             p2sh_input_serialized_len(
                 &fvk.derive_address(zip32::Scope::External, NonHardenedChildIndex::ZERO)
                     .1
@@ -1592,6 +1798,7 @@ pub(crate) mod tests {
     ) -> TxId {
         let prover = LocalTxProver::bundled();
         let proven = Prover::new(pczt)
+            .expect("valid PCZT")
             .create_sapling_proofs(test_rng(), &prover, &prover)
             .unwrap()
             .finish();
@@ -1648,6 +1855,7 @@ pub(crate) mod tests {
         let mut input_paths = vec![];
         let mut change_indices = vec![];
         Verifier::new(pczt.clone())
+            .expect("valid PCZT")
             .with_transparent::<Infallible, _>(|bundle| {
                 for input in bundle.inputs() {
                     let (scope, index) = address_path(fvk, &input.script_pubkey().to_bytes());
@@ -1706,7 +1914,7 @@ pub(crate) mod tests {
     ) {
         let change_address = fvk.derive_address(zip32::Scope::Internal, change_index).0;
         assert_matches!(
-            st.wallet().get_transparent_address_metadata(account, &change_address),
+            st.wallet().get_transparent_address_metadata(account, &change_address.into()),
             Ok(Some(meta)) if matches!(
                 meta.source(),
                 TransparentAddressSource::Zip48 { scope: zip32::Scope::Internal, address_index }
@@ -1723,7 +1931,7 @@ pub(crate) mod tests {
                     ConfirmationsPolicy::MIN,
                 )
                 .unwrap()
-                .get(&change_address),
+                .get(&change_address.into()),
             Some((_, balance)) if balance.spendable_value() == change_value
         );
     }
@@ -1851,6 +2059,7 @@ pub(crate) mod tests {
         };
         let mut paths = (vec![], vec![]);
         Verifier::new(pczt.clone())
+            .expect("valid PCZT")
             .with_transparent::<Infallible, _>(|bundle| {
                 paths.0 = bundle
                     .inputs()
@@ -1874,16 +2083,18 @@ pub(crate) mod tests {
         let (keys, fvk) = signing_multisig(THRESHOLD, &COSIGNER_SEEDS);
         let (mut st, account) = funded_zip48_account(&fvk);
 
-        // The creator's wallet has observed an output at the last internal address of its
-        // initial gap window, and so allocates change beyond the window of the cosigners'
+        // The creator's wallet has observed a settled output at the last internal address of
+        // its initial gap window, and so allocates change beyond the window of the cosigners'
         // wallets, which have not.
-        let internal_limit = KeysGapLimits::default().internal();
+        let internal_limit = KeysGapLimits::default().internal().get();
+        let received_at = st.wallet().chain_height().unwrap().unwrap();
         receive(
             &mut st,
             &fvk.derive_address(zip32::Scope::Internal, last_index(internal_limit))
                 .0,
             INTERNAL_LAST_OUTPOINT,
         );
+        settle_payment_at::<TestDbFactory>(&mut st, received_at);
         let request = transparent_and_shielded_request(&st);
         let proposal = propose(
             &mut st,
@@ -1927,7 +2138,7 @@ pub(crate) mod tests {
                 assert_matches!(
                     cosigner_st
                         .wallet()
-                        .get_transparent_address_metadata(cosigner_account, &change_address),
+                        .get_transparent_address_metadata(cosigner_account, &change_address.into()),
                     Ok(None)
                 );
                 assert_eq!(
@@ -1938,7 +2149,7 @@ pub(crate) mod tests {
                 assert_matches!(
                     cosigner_st
                         .wallet()
-                        .get_transparent_address_metadata(cosigner_account, &change_address),
+                        .get_transparent_address_metadata(cosigner_account, &change_address.into()),
                     Ok(Some(meta)) if matches!(meta.exposure(), Exposure::Exposed { .. })
                 );
 
@@ -2006,7 +2217,7 @@ pub(crate) mod tests {
         assert_matches!(
             cosigner_st
                 .wallet()
-                .get_transparent_address_metadata(cosigner_account, &change_address),
+                .get_transparent_address_metadata(cosigner_account, &change_address.into()),
             Ok(Some(meta)) if meta.exposure() == Exposure::Unknown
         );
 
@@ -2082,6 +2293,7 @@ pub(crate) mod tests {
             )
             .unwrap();
             Updater::new(pczt.clone())
+                .expect("valid PCZT")
                 .update_transparent_with(|mut updater| {
                     updater.update_output_with(foreign_index, |mut output| {
                         output.set_bip32_derivation(PLANTED_PUBKEY, derivation);
@@ -2162,7 +2374,7 @@ pub(crate) mod tests {
             assert_matches!(
                 cosigner_st
                     .wallet()
-                    .get_transparent_address_metadata(cosigner_account, &internal(index)),
+                    .get_transparent_address_metadata(cosigner_account, &internal(index).into()),
                 Ok(Some(meta)) if meta.exposure() == Exposure::Unknown
             );
         }
@@ -2296,14 +2508,12 @@ pub(crate) mod tests {
     #[cfg(feature = "pczt-tests")]
     fn zip48_signature_status_and_txid_on_v6_transactions() {
         // A network on which NU6.3, and so the v6 transaction format, is active from NU5.
-        let nu5 = TestBuilder::<(), ()>::DEFAULT_NETWORK.nu5;
-        let network = LocalNetwork {
-            nu6: nu5,
-            nu6_1: nu5,
-            nu6_2: nu5,
-            nu6_3: nu5,
-            ..TestBuilder::<(), ()>::DEFAULT_NETWORK
-        };
+        let nu5 = TestBuilder::<(), ()>::DEFAULT_NETWORK
+            .activation_height(NetworkUpgrade::Nu5)
+            .expect("the default test network activates NU5");
+        let network = TestBuilder::<(), ()>::DEFAULT_NETWORK
+            .activating_through(NetworkUpgrade::Nu6_3, nu5)
+            .expect("the activation heights are in activation order");
         let (keys, fvk) = signing_multisig(THRESHOLD, &COSIGNER_SEEDS);
         let (mut st, account) = funded_zip48_account_on(&fvk, network);
         let request = transparent_and_shielded_request(&st);
@@ -2388,7 +2598,7 @@ pub(crate) mod tests {
 
         // The cosigner verifies as many PCZTs as its gap window has internal addresses, each
         // paying change to a different one, and accepts none of them.
-        for _ in 0..KeysGapLimits::default().internal() {
+        for _ in 0..KeysGapLimits::default().internal().get() {
             let request = transparent_and_shielded_request(&st);
             let proposal = propose(
                 &mut st,
@@ -2518,6 +2728,203 @@ pub(crate) mod tests {
             st.create_pczt_from_proposal::<Infallible, _, Infallible>(
                 account,
                 OvkPolicy::Sender,
+                &proposal,
+                None,
+            ),
+            Ok(_)
+        );
+    }
+
+    #[cfg(any(feature = "pczt-tests", feature = "transparent-key-import"))]
+    fn nu8_network() -> LocalNetwork {
+        let default_network = TestBuilder::<(), ()>::DEFAULT_NETWORK;
+        let overwinter = default_network
+            .activation_height(NetworkUpgrade::Overwinter)
+            .expect("the default test network activates Overwinter");
+        let sapling = default_network
+            .activation_height(NetworkUpgrade::Sapling)
+            .expect("the default test network activates Sapling");
+        LocalNetwork::new(&[
+            (NetworkUpgrade::Overwinter, overwinter),
+            (NetworkUpgrade::Sapling, sapling),
+            (NetworkUpgrade::Nu8, sapling + 1),
+        ])
+        .expect("the activation heights are in activation order")
+    }
+
+    #[test]
+    #[cfg(feature = "pczt-tests")]
+    fn pq_pczt_rejection_does_not_reserve_transparent_change() {
+        let (mut st, account) = funded_zip48_account_on(&testnet_2_of_3_fvk(), nu8_network());
+        let recipient = EncodedUa::try_from_items(
+            Revision::R2,
+            vec![Uitem::Data(Receiver::PqP2sh(PqP2shReceiver::from_parts(
+                PqScheme::BONSAI,
+                [0x5a; 32],
+            )))],
+        )
+        .unwrap();
+        let address = zcash_address::ZcashAddress::try_from_encoded(
+            &recipient.encode(&st.network().network_type()),
+        )
+        .unwrap();
+        let request = TransactionRequest::new(vec![Payment::without_memo(
+            address,
+            TRANSPARENT_PAYMENT_VALUE,
+        )])
+        .unwrap();
+        let proposal = propose(
+            &mut st,
+            account,
+            request,
+            TransparentChangePolicy::TransparentChangeFromTransparentInputs,
+        )
+        .unwrap();
+        assert_eq!(proposal.proposed_version(), Some(TxVersion::V7));
+        assert!(change_value(&proposal) > Zatoshis::ZERO);
+        assert_matches!(
+            st.create_pczt_from_proposal::<Infallible, _, Infallible>(
+                account,
+                OvkPolicy::Discard,
+                &proposal,
+                None,
+            ),
+            Err(Error::Pczt(PcztError::PqReceiverNotSupported))
+        );
+        let reserved = st
+            .wallet_mut()
+            .reserve_next_n_internal_addresses(account, SINGLE_ADDRESS, TransactionExpiry::NEVER)
+            .unwrap();
+        assert_matches!(
+            reserved.as_slice(),
+            [(_, metadata)] if matches!(
+                metadata.source(),
+                TransparentAddressSource::Zip48 {
+                    scope: zip32::Scope::Internal,
+                    address_index: NonHardenedChildIndex::ZERO,
+                }
+            )
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "pczt-tests")]
+    fn zip48_cosigner_derivations_reject_pq_outputs() {
+        let (keys, fvk) = signing_multisig(THRESHOLD, &COSIGNER_SEEDS);
+        let (st, account) = funded_zip48_account_on(&fvk, nu8_network());
+        let receiver = PqP2shReceiver::from_parts(PqScheme::BONSAI, [0x5a; 32]);
+        let output = PqOutput::parse(
+            u64::from(TRANSPARENT_PAYMENT_VALUE),
+            pq::Format::V0.to_byte(),
+            receiver.scheme().to_u8(),
+            *receiver.commitment(),
+            None,
+            BTreeMap::new(),
+            None,
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let bundle = PcztBundle::parse_with_pq(vec![], vec![], vec![], vec![output]).unwrap();
+        let network = *st.network();
+        let target = network.activation_height(NetworkUpgrade::Nu8).unwrap();
+        let parts = PcztParts::from_parts(
+            network,
+            TxVersion::V7,
+            BranchId::Nu8,
+            0,
+            target,
+            Some(bundle),
+            None,
+            None,
+            None,
+        );
+        let pczt = Creator::build_from_parts(parts).unwrap();
+        let key = keys[0].to_account_pubkey();
+        let seed_fp = SeedFingerprint::from_seed(&COSIGNER_SEEDS[0]).unwrap();
+        let result = add_zip48_cosigner_derivations(st.wallet(), account, pczt, &key, &seed_fp);
+        assert_matches!(result, Err(Error::Pczt(PcztError::PqReceiverNotSupported)));
+    }
+
+    #[test]
+    #[cfg(feature = "pczt-tests")]
+    fn orchard_payment_with_pq_receiver_can_create_pczt() {
+        let (mut st, zip48_account) = funded_zip48_account_on(&testnet_2_of_3_fvk(), nu8_network());
+        let birthday_height = st.wallet().get_account_birthday(zip48_account).unwrap();
+        let birthday = AccountBirthday::from_parts(
+            ChainState::empty(birthday_height - 1, BlockHash([0; 32])),
+            None,
+        );
+        let (account, _) = st
+            .wallet_mut()
+            .import_account_hd(
+                "hd",
+                &Secret::new(HD_SEED.to_vec()),
+                zip32::AccountId::ZERO,
+                &birthday,
+                None,
+            )
+            .unwrap();
+        let account = account.id();
+        st.scan_cached_blocks(birthday_height, 1);
+        let funding_address = *st
+            .wallet()
+            .get_transparent_receivers(account, false, false)
+            .unwrap()
+            .keys()
+            .next()
+            .unwrap();
+        receive(
+            &mut st,
+            funding_address.legacy().expect("ZIP 48 receiver"),
+            OutPoint::new([9; 32], 0),
+        );
+        let sk: orchard::keys::SpendingKey =
+            Option::from(orchard::keys::SpendingKey::from_bytes([0x2a; 32])).unwrap();
+        let orchard = orchard::keys::FullViewingKey::from(&sk)
+            .address_at(0u32, zip32::Scope::External)
+            .to_raw_address_bytes();
+        let recipient = EncodedUa::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(Receiver::Orchard(orchard)),
+                Uitem::Data(Receiver::PqP2sh(PqP2shReceiver::from_parts(
+                    PqScheme::BONSAI,
+                    [0x5a; 32],
+                ))),
+            ],
+        )
+        .unwrap();
+        let address = zcash_address::ZcashAddress::try_from_encoded(
+            &recipient.encode(&st.network().network_type()),
+        )
+        .unwrap();
+        let request = TransactionRequest::new(vec![
+            Payment::new(
+                address,
+                Some(TRANSPARENT_PAYMENT_VALUE),
+                Some(zcash_protocol::memo::MemoBytes::empty()),
+                None,
+                None,
+                vec![],
+            )
+            .unwrap(),
+        ])
+        .unwrap();
+        let proposal = propose(
+            &mut st,
+            account,
+            request,
+            TransparentChangePolicy::TransparentChangeAllowed,
+        )
+        .unwrap();
+        assert_eq!(
+            proposal.steps().first().payment_pools().get(&0),
+            Some(&PoolType::IRONWOOD)
+        );
+        assert_matches!(
+            st.create_pczt_from_proposal::<Infallible, _, Infallible>(
+                account,
+                OvkPolicy::Discard,
                 &proposal,
                 None,
             ),
@@ -2856,5 +3263,21 @@ pub(crate) mod tests {
             )
             .unwrap();
         assert_eq!(descriptors, 0);
+    }
+
+    /// A ZIP 48 account serves every request that allows a transparent receiver from the
+    /// transparent issue window.
+    #[test]
+    fn zip48_account_serves_transparent_allowing_requests_from_the_issue_window() {
+        let (mut st, birthday) = test_state();
+        let fvk = testnet_2_of_3_fvk();
+        let account = st
+            .wallet_mut()
+            .import_account_zip48("multisig", &fvk, &birthday, None)
+            .unwrap();
+        st.wallet_mut().update_chain_tip(birthday.height()).unwrap();
+        check_transparent_only_issuance(&st, account.id(), |index| {
+            fvk.derive_address(zip32::Scope::External, index).0
+        });
     }
 }

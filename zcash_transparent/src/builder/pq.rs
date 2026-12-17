@@ -3,20 +3,14 @@
 use core::fmt;
 
 use zcash_script::{
-    pq::{MAX_BODY_BYTES, OP_CHECKPQSIG, check_body},
+    pq::{MAX_BODY_BYTES, check_body},
     script,
 };
 
 use crate::bundle::{
     EffectsOnly, OutPoint,
-    pq::{self, BONSAI_PUBLIC_KEY_BYTES},
+    pq::{self, bonsai},
 };
-
-/// The Bonsai key length fits in a minimal direct-push opcode.
-const PUSH_SINGLE_KEY: u8 = BONSAI_PUBLIC_KEY_BYTES as u8;
-/// One direct-push opcode, its public key, and one `OP_CHECKPQSIG`.
-#[cfg(test)]
-const SINGLE_KEY_BODY_BYTES: usize = 1 + BONSAI_PUBLIC_KEY_BYTES + 1;
 
 /// The scheme and encoded public key of a recognized single-key spending body.
 ///
@@ -144,22 +138,11 @@ impl<V> PqInputInfo<V> {
     /// Currently recognizes only [`pq::Scheme::BONSAI`]. The key bytes are not validated.
     pub fn single_key_body(&self) -> Option<SingleKeyBody<'_>> {
         let scheme = self.coin.scheme();
-        let key_len = match scheme {
-            pq::Scheme::BONSAI => BONSAI_PUBLIC_KEY_BYTES,
+        let public_key = match scheme {
+            pq::Scheme::BONSAI => bonsai::parse_single_key_body(&self.body.0)?,
             _ => return None,
         };
-        let body_len = 1 + key_len + 1;
-        if self.body.0.len() == body_len
-            && self.body.0[0] == PUSH_SINGLE_KEY
-            && self.body.0[body_len - 1] == OP_CHECKPQSIG
-        {
-            Some(SingleKeyBody {
-                scheme,
-                public_key: &self.body.0[1..=key_len],
-            })
-        } else {
-            None
-        }
+        Some(SingleKeyBody { scheme, public_key })
     }
 
     /// Returns whether [`Self::single_key_body`] recognizes this coin and body.
@@ -177,6 +160,7 @@ mod tests {
     use alloc::{format, string::ToString, vec, vec::Vec};
     use core::error::Error;
 
+    use proptest::prelude::*;
     use zcash_script::{
         opcode::{
             Control, Operation,
@@ -186,20 +170,24 @@ mod tests {
         script,
     };
 
-    use super::{PUSH_SINGLE_KEY, PqInputError, PqInputInfo, SINGLE_KEY_BODY_BYTES};
+    use super::{PqInputError, PqInputInfo};
     use crate::bundle::{
         OutPoint,
-        pq::{self, BONSAI_PUBLIC_KEY_BYTES},
+        pq::{
+            self,
+            bonsai::{self, PUBLIC_KEY_BYTES, SINGLE_KEY_BODY_BYTES, testing::arb_public_key},
+        },
     };
 
     /// Arbitrary bytes in the public-key slot; structural checks do not validate keys.
-    const TEST_KEY: [u8; BONSAI_PUBLIC_KEY_BYTES] = [0xab; BONSAI_PUBLIC_KEY_BYTES];
+    const TEST_KEY: [u8; PUBLIC_KEY_BYTES] = [0xab; PUBLIC_KEY_BYTES];
 
     fn single_key_body() -> script::Code {
-        let mut body = vec![PUSH_SINGLE_KEY];
-        body.extend_from_slice(&TEST_KEY);
-        body.push(OP_CHECKPQSIG);
-        script::Code(body)
+        script::Code(
+            bonsai::PublicKey::from_array(TEST_KEY)
+                .single_key_body()
+                .to_vec(),
+        )
     }
 
     fn coin(body: &script::Code) -> pq::Output<()> {
@@ -232,6 +220,28 @@ mod tests {
         );
     }
 
+    proptest! {
+        /// A coin and a body form a record exactly when the coin commits to the body:
+        /// changing any byte of a committed body makes it a commitment mismatch.
+        #[test]
+        fn accepts_a_body_exactly_when_the_coin_commits_to_it(
+            exp_public_key in arb_public_key(),
+            index in 0..SINGLE_KEY_BODY_BYTES,
+            mask in prop_oneof![Just(0), 1..=u8::MAX],
+        ) {
+            let exp_body = script::Code(exp_public_key.single_key_body().to_vec());
+            let mut body = exp_body.clone();
+            body.0[index] ^= mask;
+            let result = PqInputInfo::from_parts(OutPoint::fake(), coin(&exp_body), body);
+            if mask == 0 {
+                let input = result.unwrap();
+                prop_assert_eq!(&input.body().0, &exp_body.0);
+            } else {
+                prop_assert_eq!(result.unwrap_err(), PqInputError::CommitmentMismatch);
+            }
+        }
+    }
+
     #[test]
     fn rejects_commitment_mismatch() {
         let body = single_key_body();
@@ -247,7 +257,8 @@ mod tests {
     fn rejects_invalid_committed_body_with_error_source() {
         let bodies = [
             script::Code(vec![Operation::OP_CHECKSIG as u8]),
-            script::Code(vec![PUSH_SINGLE_KEY]),
+            // The push of a key, without the key.
+            script::Code(single_key_body().0[..1].to_vec()),
             script::Code(vec![Control::OP_IF as u8]),
         ];
         for body in bodies {
@@ -324,31 +335,26 @@ mod tests {
         assert_eq!(input.body().0.len(), SINGLE_KEY_BODY_BYTES);
     }
 
-    #[test]
-    fn recognizes_single_key_only_for_bonsai() {
-        for byte in u8::MIN..=u8::MAX {
-            let body = single_key_body();
-            let coin = pq::Output::new(
-                (),
-                pq::Scheme::from_byte(byte),
-                pq::Commitment::from_body(&body.0),
-            );
-            let input = PqInputInfo::from_parts(OutPoint::fake(), coin, body).unwrap();
-            assert_eq!(input.is_single_key(), byte == pq::Scheme::BONSAI.to_byte());
-            assert_eq!(input.single_key_body().is_some(), input.is_single_key());
-        }
-    }
-
-    #[test]
-    fn recognizes_bonsai_single_key_with_arbitrary_key_bytes() {
-        for byte in u8::MIN..=u8::MAX {
-            let mut body = single_key_body();
-            body.0[1..=BONSAI_PUBLIC_KEY_BYTES].fill(byte);
-            let input = record(body);
-            assert!(input.is_single_key());
-            let single_key = input.single_key_body().unwrap();
-            assert_eq!(single_key.scheme(), pq::Scheme::BONSAI);
-            assert_eq!(single_key.public_key(), &[byte; BONSAI_PUBLIC_KEY_BYTES]);
+    proptest! {
+        /// Recognition dispatches on the coin's scheme: under every scheme byte, the body
+        /// of a Bonsai key is recognized, with that key, exactly when the scheme is
+        /// Bonsai.
+        #[test]
+        fn recognizes_the_single_key_body_of_any_bonsai_key_only_for_bonsai(
+            exp_public_key in arb_public_key(),
+        ) {
+            let body = script::Code(exp_public_key.single_key_body().to_vec());
+            for byte in u8::MIN..=u8::MAX {
+                let scheme = pq::Scheme::from_byte(byte);
+                let coin = pq::Output::new((), scheme, pq::Commitment::from_body(&body.0));
+                let input = PqInputInfo::from_parts(OutPoint::fake(), coin, body.clone()).unwrap();
+                let exp_recognized = (scheme == pq::Scheme::BONSAI)
+                    .then_some(&exp_public_key.as_bytes()[..]);
+                let single_key = input.single_key_body();
+                prop_assert_eq!(single_key.map(|k| k.public_key()), exp_recognized);
+                prop_assert!(single_key.is_none_or(|k| k.scheme() == scheme));
+                prop_assert_eq!(input.is_single_key(), single_key.is_some());
+            }
         }
     }
 
@@ -382,7 +388,7 @@ mod tests {
     #[test]
     fn single_key_recognition_rejects_near_misses() {
         // Preserve parseability when changing the key's direct-push length.
-        for key_len in [BONSAI_PUBLIC_KEY_BYTES - 1, BONSAI_PUBLIC_KEY_BYTES + 1] {
+        for key_len in [PUBLIC_KEY_BYTES - 1, PUBLIC_KEY_BYTES + 1] {
             let mut body = vec![u8::try_from(key_len).unwrap()];
             body.extend(vec![TEST_KEY[0]; key_len]);
             body.push(OP_CHECKPQSIG);

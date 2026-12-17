@@ -24,14 +24,14 @@ impl super::Verifier {
             )
             .map_err(OrchardError::Parse)?;
 
-        f(&parsed.bundle)?;
+        f(&parsed)?;
 
         Ok(Self {
             pczt: Pczt {
                 global,
                 transparent,
                 sapling,
-                orchard: parsed.reserialize(),
+                orchard: crate::orchard::Bundle::serialize_from(parsed),
                 ironwood,
                 issue,
             },
@@ -65,14 +65,14 @@ impl super::Verifier {
             )
             .map_err(OrchardError::Parse)?;
 
-        f(&parsed.bundle)?;
+        f(&parsed)?;
 
         Ok(Self {
             pczt: Pczt {
                 global,
                 transparent,
                 sapling,
-                orchard: parsed.reserialize(),
+                orchard: crate::orchard::Bundle::serialize_from(parsed),
                 ironwood,
                 issue,
             },
@@ -98,7 +98,7 @@ impl super::Verifier {
             .into_ironwood_parsed(anchor_requirement)
             .map_err(OrchardError::Parse)?;
 
-        f(&parsed.bundle)?;
+        f(&parsed)?;
 
         Ok(Self {
             pczt: Pczt {
@@ -106,7 +106,7 @@ impl super::Verifier {
                 transparent,
                 sapling,
                 orchard,
-                ironwood: parsed.reserialize(),
+                ironwood: crate::orchard::Bundle::serialize_from(parsed),
                 issue,
             },
         })

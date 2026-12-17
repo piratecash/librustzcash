@@ -6,14 +6,7 @@
 use rand_core::{CryptoRng, Rng};
 use zcash_primitives::transaction::sighash::{SignableInput, V7SignatureContext};
 
-use crate::{
-    ExtractError, ParsedPczt, Pczt, PcztSighashData,
-    common::{
-        FLAG_SHIELDED_MODIFIABLE, FLAG_TRANSPARENT_INPUTS_MODIFIABLE,
-        FLAG_TRANSPARENT_OUTPUTS_MODIFIABLE,
-    },
-    precompute_sighash_data,
-};
+use crate::{ExtractError, ParsedPczt, Pczt, PcztSighashData, precompute_sighash_data};
 
 pub struct IoFinalizer {
     pczt: Pczt,
@@ -28,6 +21,12 @@ impl IoFinalizer {
     /// Finalizes the IO of the PCZT.
     ///
     /// `rng` provides the randomness for the signatures of any dummy shielded spends.
+    ///
+    /// With `unstable-pczt-v3`, a positive V7 ZIP 233 amount satisfies the output
+    /// requirement even if there are no ordinary outputs.
+    ///
+    /// Returns [`Error::Extract`] if a shielded delta of a V7 transaction is outside the
+    /// range that ZIP 248 permits for its pool.
     pub fn finalize_io<R: Rng + CryptoRng>(self, rng: R) -> Result<Pczt, Error> {
         self.finalize_io_inner(rng).map(|(pczt, _)| pczt)
     }
@@ -52,6 +51,8 @@ impl IoFinalizer {
         mut rng: R,
     ) -> Result<(Pczt, Option<[u8; 32]>), Error> {
         let Self { pczt } = self;
+        pczt.validate_v7_shielded_deltas()
+            .map_err(ExtractError::InvalidPczt)?;
 
         let has_orchard_actions = !pczt.orchard.actions.is_empty();
         let has_ironwood_actions = !pczt.ironwood.actions.is_empty();
@@ -59,13 +60,30 @@ impl IoFinalizer {
         let has_shielded_spends = has_sapling_spends || has_orchard_actions || has_ironwood_actions;
         let has_shielded_outputs =
             !(pczt.sapling.outputs.is_empty() && !has_orchard_actions && !has_ironwood_actions);
+        #[cfg(feature = "unstable-pczt-v3")]
+        let has_zip233_output = pczt.global.is_v7()
+            && pczt.global.zip233_amount > zcash_protocol::value::Zatoshis::ZERO;
+        #[cfg(not(feature = "unstable-pczt-v3"))]
+        let has_zip233_output = false;
 
         // We can't build a transaction that has no spends or outputs.
         // However, we don't attempt to reject an entirely dummy transaction.
-        if pczt.transparent.inputs.is_empty() && !has_shielded_spends {
+        #[cfg(feature = "unstable-pczt-v3")]
+        let has_pq_spends = !pczt.transparent.pq_inputs.is_empty();
+        #[cfg(not(feature = "unstable-pczt-v3"))]
+        let has_pq_spends = false;
+        #[cfg(feature = "unstable-pczt-v3")]
+        let has_pq_outputs = !pczt.transparent.pq_outputs.is_empty();
+        #[cfg(not(feature = "unstable-pczt-v3"))]
+        let has_pq_outputs = false;
+        if pczt.transparent.inputs.is_empty() && !has_pq_spends && !has_shielded_spends {
             return Err(Error::NoSpends);
         }
-        if pczt.transparent.outputs.is_empty() && !has_shielded_outputs {
+        if pczt.transparent.outputs.is_empty()
+            && !has_pq_outputs
+            && !has_shielded_outputs
+            && !has_zip233_output
+        {
             return Err(Error::NoOutputs);
         }
 
@@ -111,10 +129,8 @@ impl IoFinalizer {
 
         // After shielded IO finalization, the transaction effects cannot be modified
         // because dummy spends will have been signed.
-        if has_shielded_spends || has_shielded_outputs {
-            global.tx_modifiable &= !(FLAG_TRANSPARENT_INPUTS_MODIFIABLE
-                | FLAG_TRANSPARENT_OUTPUTS_MODIFIABLE
-                | FLAG_SHIELDED_MODIFIABLE);
+        if has_shielded_spends || has_shielded_outputs || global.is_v7() {
+            global.freeze_modifications();
         }
         let sighash_data = precompute_sighash_data(&global, tx_data, &transparent)?;
 
@@ -137,23 +153,20 @@ impl IoFinalizer {
                     .map_err(Error::SaplingFinalize)?;
                 if has_orchard_actions {
                     orchard
-                        .bundle
                         .finalize_io(shielded_sighash, &mut rng)
                         .map_err(Error::OrchardFinalize)?;
                 }
                 #[cfg(feature = "zsa")]
                 if let Some(orchard) = orchard_zsa
                     .as_mut()
-                    .filter(|orchard| !orchard.bundle.actions().is_empty())
+                    .filter(|orchard| !orchard.actions().is_empty())
                 {
                     orchard
-                        .bundle
                         .finalize_io(shielded_sighash, &mut rng)
                         .map_err(Error::OrchardFinalize)?;
                 }
                 if has_ironwood_actions {
                     ironwood
-                        .bundle
                         .finalize_io(shielded_sighash, &mut rng)
                         .map_err(Error::IronwoodFinalize)?;
                 }
@@ -175,7 +188,7 @@ impl IoFinalizer {
                 macro_rules! finalize_orchard_pool {
                     ($bundle:expr, $action:ident, $finalize:ident) => {{
                         let bundle = &mut $bundle;
-                        let action_sighashes = (0..bundle.bundle.actions().len())
+                        let action_sighashes = (0..bundle.actions().len())
                             .map(|index| {
                                 data.signature_hash(&V7SignatureContext::$action { index })
                                     .map(|hash| *hash.as_ref())
@@ -183,7 +196,6 @@ impl IoFinalizer {
                             })
                             .collect::<Result<alloc::vec::Vec<_>, _>>()?;
                         bundle
-                            .bundle
                             .finalize_io_with_sighashes(&action_sighashes, &mut rng)
                             .map_err(Error::$finalize)?;
                     }};
@@ -199,9 +211,9 @@ impl IoFinalizer {
             }
         };
 
-        let orchard = orchard.reserialize();
+        let orchard = crate::orchard::Bundle::serialize_from(orchard);
         #[cfg(feature = "zsa")]
-        let orchard = orchard_zsa.map_or(orchard, crate::orchard::Parsed::reserialize);
+        let orchard = orchard_zsa.map_or(orchard, crate::orchard::Bundle::serialize_from);
 
         Ok((
             Pczt {
@@ -209,7 +221,7 @@ impl IoFinalizer {
                 transparent: crate::transparent::Bundle::serialize_from(transparent),
                 sapling: sapling.reserialize(),
                 orchard,
-                ironwood: ironwood.reserialize(),
+                ironwood: crate::orchard::Bundle::serialize_from(ironwood),
                 issue,
             },
             shielded_sighash,

@@ -1,11 +1,12 @@
 //! Types and operations specific to generation of transparent addresses using a "gap limit"
-//! strategy, as described by [`BIP 44`].
+//! strategy, as described by [`BIP 44`]. [`GapLimits`] also holds the [ZIP 333] window size
+//! of the external scope of post-quantum keys.
 //!
 //! [`BIP 44`]: https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki
+//! [ZIP 333]: https://zips.z.cash/zip-0333
 
 use alloc::vec::Vec;
-use core::hash::Hash;
-use core::ops::Range;
+use core::{hash::Hash, num::NonZeroU32, ops::RangeInclusive};
 
 use crate::{
     address::Address,
@@ -13,14 +14,24 @@ use crate::{
         AddressGenerationError, UnifiedAddressRequest, UnifiedFullViewingKey,
         UnifiedIncomingViewingKey,
         transparent::{
-            AccountPubKey, IncomingViewingKey, NonHardenedChildIndex, NonHardenedChildRange,
-            TransparentKeyScope, zip48::P2shFullViewingKey,
+            AccountPubKey, IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope,
+            window::Window, zip48::P2shFullViewingKey,
         },
     },
 };
 use transparent::address::TransparentAddress;
 use zcash_address::unified::Typecode;
 use zip32::{DiversifierIndex, Scope};
+
+/// The default external window size; ZIP 333 `W_external`.
+const DEFAULT_EXTERNAL: NonZeroU32 = NonZeroU32::new(10).unwrap();
+/// The default internal window size; ZIP 333 `W_internal`.
+const DEFAULT_INTERNAL: NonZeroU32 = NonZeroU32::new(5).unwrap();
+/// The default ephemeral window size.
+const DEFAULT_EPHEMERAL: NonZeroU32 = NonZeroU32::new(10).unwrap();
+/// The default window size of the external post-quantum scope. ZIP 333 "Initial
+/// restrictions" sets `W = 1` for that scope.
+const DEFAULT_PQ_EXTERNAL: NonZeroU32 = NonZeroU32::MIN;
 
 /// Configuration for gap limits used in transparent address management.
 ///
@@ -38,11 +49,16 @@ use zip32::{DiversifierIndex, Scope};
 /// - **External addresses**: Addresses shared with external parties.
 /// - **Internal (change) addresses**: Used for transparent change outputs.
 /// - **Ephemeral addresses**: Used for single-use purposes like ZIP-320 TEX address transfers.
+/// - **Post-quantum external keys**: the [ZIP 333] window size of the external scope of
+///   post-quantum keys.
+///
+/// [ZIP 333]: https://zips.z.cash/zip-0333
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct GapLimits {
-    external: u32,
-    internal: u32,
-    ephemeral: u32,
+    external: NonZeroU32,
+    internal: NonZeroU32,
+    ephemeral: NonZeroU32,
+    pq_external: NonZeroU32,
 }
 
 impl GapLimits {
@@ -51,35 +67,59 @@ impl GapLimits {
     /// The gap limits recommended for use with this crate are supplied by the [`Default`]
     /// implementation for this type.
     ///
-    /// This constructor is only available under the `unstable` feature, as it is not recommended
-    /// for general use.
+    /// Inputs:
+    /// - `external`: the gap limit for external-scoped addresses.
+    /// - `internal`: the gap limit for internal-scoped addresses.
+    /// - `ephemeral`: the gap limit for ephemeral-scoped addresses.
+    /// - `pq_external`: the window size of the external scope of post-quantum keys. [ZIP 333]
+    ///   "Initial restrictions" currently requires this size to be 1.
+    ///
+    /// This constructor is available under the `unstable` or `test-dependencies` feature, as it
+    /// is not recommended for general use.
+    ///
+    /// [ZIP 333]: https://zips.z.cash/zip-0333
     #[cfg(any(test, feature = "test-dependencies", feature = "unstable"))]
-    pub fn new(external: u32, internal: u32, ephemeral: u32) -> Self {
+    pub fn new(
+        external: NonZeroU32,
+        internal: NonZeroU32,
+        ephemeral: NonZeroU32,
+        pq_external: NonZeroU32,
+    ) -> Self {
         Self {
             external,
             internal,
             ephemeral,
+            pq_external,
         }
     }
 
     /// Returns the gap limit for external-scoped addresses.
-    pub fn external(&self) -> u32 {
+    pub fn external(&self) -> NonZeroU32 {
         self.external
     }
 
     /// Returns the gap limit for internal-scoped addresses.
-    pub fn internal(&self) -> u32 {
+    pub fn internal(&self) -> NonZeroU32 {
         self.internal
     }
 
     /// Returns the gap limit for ephemeral-scoped addresses.
-    pub fn ephemeral(&self) -> u32 {
+    pub fn ephemeral(&self) -> NonZeroU32 {
         self.ephemeral
     }
 
+    /// Returns the window size for the external scope of post-quantum keys. [ZIP 333]
+    /// "Initial restrictions" currently requires this size to be 1.
+    ///
+    /// [ZIP 333]: https://zips.z.cash/zip-0333
+    pub fn pq_external(&self) -> NonZeroU32 {
+        self.pq_external
+    }
+
     /// Returns the gap limit for the given transparent key scope, or `None` if the key scope is
-    /// one for which gap limits are not managed by this type.
-    pub fn limit_for(&self, scope: TransparentKeyScope) -> Option<u32> {
+    /// one for which gap limits are not managed by this type. The post-quantum window size is
+    /// available only through [`Self::pq_external`].
+    pub fn limit_for(&self, scope: TransparentKeyScope) -> Option<NonZeroU32> {
         match scope {
             TransparentKeyScope::EXTERNAL => Some(self.external()),
             TransparentKeyScope::INTERNAL => Some(self.internal()),
@@ -94,6 +134,7 @@ impl GapLimits {
 /// - external addresses: 10
 /// - transparent internal (change) addresses: 5
 /// - ephemeral addresses: 10
+/// - post-quantum external keys: 1 (ZIP 333 "Initial restrictions")
 ///
 /// These limits are chosen with the following rationale:
 /// - At present, many wallets query light wallet servers with a set of addresses, because querying
@@ -114,9 +155,10 @@ impl GapLimits {
 impl Default for GapLimits {
     fn default() -> Self {
         Self {
-            external: 10,
-            internal: 5,
-            ephemeral: 10,
+            external: DEFAULT_EXTERNAL,
+            internal: DEFAULT_INTERNAL,
+            ephemeral: DEFAULT_EPHEMERAL,
+            pq_external: DEFAULT_PQ_EXTERNAL,
         }
     }
 }
@@ -134,17 +176,34 @@ pub trait AddressStore {
     /// A wallet-internal account identifier.
     type AccountRef: Copy + Eq + Hash;
 
-    /// Returns the transparent address index at the start of the first gap of at least `gap_limit`
-    /// indices in the given account, considering only addresses derived for the specified key scope.
+    /// Returns the watch window of the given account and key scope.
     ///
-    /// Returns `Ok(None)` if the gap would start at an index greater than the maximum valid
-    /// non-hardened transparent child index.
-    fn find_gap_start(
+    /// The watch window is [`Window::compute`] applied to the set of used child indices in
+    /// that scope. A child index is used if a mined transaction pays an output, transparent or
+    /// shielded, to an address derived at that index. A mined transaction has one or more
+    /// confirmations; an unmined transaction does not count. The used set contains the
+    /// settled indices from which [ZIP 333] computes its window, so the watch window starts at
+    /// or after the start of the ZIP 333 window.
+    ///
+    /// Preconditions: None.
+    ///
+    /// Inputs:
+    /// - `account_ref`: the account to read.
+    /// - `key_scope`: the key scope to read.
+    /// - `size`: the window size.
+    ///
+    /// Outputs: the watch window, or `Ok(None)` exactly when [`Window::compute`] returns
+    /// `None`. Returns an error if the storage backend fails.
+    ///
+    /// Side effects: None.
+    ///
+    /// [ZIP 333]: https://zips.z.cash/zip-0333
+    fn watch_window(
         &self,
         account_ref: Self::AccountRef,
         key_scope: TransparentKeyScope,
-        gap_limit: u32,
-    ) -> Result<Option<NonHardenedChildIndex>, Self::Error>;
+        size: NonZeroU32,
+    ) -> Result<Option<Window<NonHardenedChildIndex>>, Self::Error>;
 
     /// Persists a range of derived transparent addresses to the wallet storage.
     ///
@@ -232,7 +291,7 @@ enum TransparentKey<'a> {
     P2sh(&'a P2shFullViewingKey),
 }
 
-/// Generates a list of addresses for the given range of transparent child indices.
+/// Generates a list of addresses for the given inclusive range of transparent child indices.
 ///
 /// For external-scoped addresses, a unified address is generated using the provided
 /// [`UnifiedAddressRequest`]; for internal and ephemeral scopes, the raw transparent address is
@@ -254,7 +313,7 @@ pub fn generate_address_list(
     account_ufvk: Option<&UnifiedFullViewingKey>,
     key_scope: TransparentKeyScope,
     request: UnifiedAddressRequest,
-    range_to_store: Range<NonHardenedChildIndex>,
+    range_to_store: RangeInclusive<NonHardenedChildIndex>,
     require_key: bool,
 ) -> Result<Vec<(Address, TransparentAddress, NonHardenedChildIndex)>, AddressGenerationError> {
     let account_key = match (
@@ -323,8 +382,8 @@ pub fn generate_address_list(
         )),
     };
 
-    NonHardenedChildRange::from(range_to_store)
-        .into_iter()
+    (range_to_store.start().index()..=range_to_store.end().index())
+        .filter_map(NonHardenedChildIndex::from_index)
         .map(|transparent_child_index| {
             let (address, transparent_address) = gen_addrs(key_scope, transparent_child_index)?;
             Ok((address, transparent_address, transparent_child_index))
@@ -378,14 +437,14 @@ where
         ))?;
 
     let mut highest_used: Option<NonHardenedChildIndex> = None;
-    while let Some(gap_start) = wallet_db
-        .find_gap_start(account_id, key_scope, gap_limit)
+    while let Some(window) = wallet_db
+        .watch_window(account_id, key_scope, gap_limit)
         .map_err(GapAddressesError::Storage)?
     {
-        // Reconciliation reported an address used at or beyond this gap start, so the store
+        // Reconciliation reported an address used at or beyond this window start, so the store
         // disagrees with it. Deriving a window that overlaps the previous one could repeat
         // forever, so stop here; that window has already been stored and checked.
-        if highest_used.is_some_and(|used| gap_start <= used) {
+        if highest_used.is_some_and(|used| window.start() <= used) {
             break;
         }
 
@@ -394,7 +453,7 @@ where
             account_ufvk,
             key_scope,
             request,
-            gap_start..gap_start.saturating_add(gap_limit),
+            window.indices(),
             require_key,
         )
         .map_err(GapAddressesError::AddressGeneration)?;
@@ -425,7 +484,7 @@ mod tests {
     use zcash_protocol::consensus::MAIN_NETWORK;
     use zip32::{AccountId, Scope};
 
-    use super::generate_address_list;
+    use super::{GapLimits, generate_address_list};
     use crate::{
         address::Address,
         keys::{
@@ -437,14 +496,26 @@ mod tests {
         },
     };
 
+    /// The default window sizes are the ZIP 333 parameters: `W_external = 10`,
+    /// `W_internal = 5`, and `W = 1` for the external post-quantum scope ("Initial
+    /// restrictions"); the ephemeral size is 10.
+    #[test]
+    fn default_gap_limits_match_zip333() {
+        let limits = GapLimits::default();
+        assert_eq!(limits.external().get(), 10);
+        assert_eq!(limits.internal().get(), 5);
+        assert_eq!(limits.ephemeral().get(), 10);
+        assert_eq!(limits.pq_external().get(), 1);
+    }
+
     /// The seeds of the participants of the test multisig account.
     const PARTICIPANT_SEEDS: [[u8; 32]; 3] = [[1; 32], [2; 32], [3; 32]];
 
     /// The number of signatures the test multisig account requires.
     const THRESHOLD: u8 = 2;
 
-    /// The end of the range of address indices generated for each scope.
-    const RANGE_END: NonHardenedChildIndex = NonHardenedChildIndex::const_from_index(3);
+    /// The last address index generated for each scope.
+    const RANGE_LAST: NonHardenedChildIndex = NonHardenedChildIndex::const_from_index(2);
 
     fn multisig_fvk() -> FullViewingKey {
         let key_info = PARTICIPANT_SEEDS
@@ -469,7 +540,7 @@ mod tests {
             Some(ufvk),
             key_scope,
             UnifiedAddressRequest::ALLOW_ALL,
-            NonHardenedChildIndex::ZERO..RANGE_END,
+            NonHardenedChildIndex::ZERO..=RANGE_LAST,
             require_key,
         )
     }
@@ -484,7 +555,10 @@ mod tests {
             (TransparentKeyScope::INTERNAL, Scope::Internal),
         ] {
             let addresses = generate(&ufvk, key_scope, true).unwrap();
-            assert_eq!(addresses.len(), usize::try_from(RANGE_END.index()).unwrap());
+            assert_eq!(
+                addresses.len(),
+                usize::try_from(RANGE_LAST.index() + 1).unwrap()
+            );
             for (address, taddr, index) in addresses {
                 assert_eq!(taddr, fvk.derive_address(scope, index).0);
                 assert_eq!(address.to_transparent_address(), Some(taddr));

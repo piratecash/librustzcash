@@ -56,9 +56,13 @@ use crate::{
 use {
     crate::TransparentAddressMetadata,
     ::transparent::{address::TransparentAddress, bundle::OutPoint},
+    zcash_address::unified::PqP2shReceiver,
     zcash_client_backend::fees::StandardFeeRule,
-    zcash_keys::keys::transparent::{
-        NonHardenedChildIndex, TransparentKeyScope, gap_limits::GapLimits,
+    zcash_keys::{
+        address::TransparentReceiver,
+        keys::transparent::{
+            NonHardenedChildIndex, TransparentKeyScope, gap_limits::GapLimits, pq::PqKeyIndex,
+        },
     },
 };
 
@@ -210,6 +214,15 @@ pub struct TestDbFactory {
 }
 
 impl TestDbFactory {
+    /// Constructs a factory that applies only the given migration targets and their dependencies.
+    #[cfg(all(test, feature = "transparent-inputs"))]
+    pub(crate) fn for_migrations(target_migrations: Vec<Uuid>) -> Self {
+        Self {
+            target_migrations: Some(target_migrations),
+            ..Self::default()
+        }
+    }
+
     /// Constructs a factory for tests that require a database file.
     pub fn file_backed() -> Self {
         Self {

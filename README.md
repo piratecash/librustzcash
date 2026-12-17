@@ -25,7 +25,6 @@ graph TB
             zcash_address
             zcash_history
             zcash_primitives
-            zcash_transparent
             zcash_proofs
             zcash_protocol
             pczt
@@ -45,9 +44,10 @@ graph TB
         end
     end
 
-    subgraph shielded_protocols
+    subgraph payment_protocols
         sapling-crypto
         orchard
+        zcash_transparent
     end
 
     subgraph protocol_components
@@ -156,8 +156,8 @@ graph TB
 
     main --> standalone_components
 
-    librustzcash --> shielded_protocols
-    shielded_protocols --> protocol_components
+    librustzcash --> payment_protocols
+    payment_protocols --> protocol_components
 
     click equihash "https://docs.rs/equihash/" _blank
     click f4jumble "https://docs.rs/f4jumble/" _blank
@@ -186,6 +186,9 @@ graph TB
 
 ### Crates
 
+The API documentation of each crate has a "Scope" section. The section lists what the
+crate provides, and what belongs in other crates. The list below is a summary.
+
 [librustzcash: a Rust Crates Walkthrough w/ nuttycom](https://free2z.cash/uploadz/public/ZcashTutorial/librustzcash-a-rust-crates.mp4)
 
 #### Zcash Protocol
@@ -211,7 +214,7 @@ graph TB
   - unified address, fvk & ivk containers
   - no dependencies on protocol-specific types
   - serialization API definitions
-* `zip321`: Parsing & serizalization for ZIP 321 payment requests
+* `zip321`: Parsing & serialization for ZIP 321 payment requests
 * `zcash_keys`: Spending Keys, Viewing Keys, & Addresses
   - protocol-specific & Unified address types
   - ZIP 32 key & address derivation implementations
@@ -235,12 +238,14 @@ graph TB
 #### Utilities & Common Dependencies
 
 * `payment_uri`: Parsing and validation for cross-chain payment request URIs
+* `eip681`: Parsing for Ethereum EIP 681 transaction request URIs
 * `f4jumble`: Encoding for Unified addresses
 * `zcash_encoding`: Bitcoin-derived transaction encoding utilities for Zcash
 * `equihash`: Proof-of-work protocol implementation
 * `zcash_history`: Zcash blockchain history tree
   - the ZIP 221 Merkle Mountain Range over per-block metadata
   - consumed by node implementations (Zebra, zcashd) for FlyClient proofs
+* `zcash`: Re-export of `zcash_primitives` under the `zcash` crate name
 
 
 ## Security Warnings

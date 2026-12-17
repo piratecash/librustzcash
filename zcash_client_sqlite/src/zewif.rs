@@ -599,6 +599,7 @@ fn decode_seed_fingerprint<S>(encoding: &str) -> Result<SeedFingerprint, ZewifIm
     if checked.hrp().to_lowercase() != SEED_FP_HRP {
         return Err(err());
     }
+    checked.validate_segwit_padding().map_err(|_| err())?;
     let bytes = checked.byte_iter().collect::<Vec<_>>();
     let bytes: [u8; 32] = bytes.try_into().map_err(|_| err())?;
     Ok(SeedFingerprint::from_bytes(bytes))
@@ -1150,7 +1151,7 @@ where
                 .map_err(ZewifImportError::Wallet)?
                 .into_iter()
                 .filter(|(_, meta)| matches!(meta.exposure(), Exposure::Exposed { .. }))
-                .map(|(taddr, _)| taddr),
+                .filter_map(|(receiver, _)| receiver.legacy().copied()),
         );
     }
     Ok(exposed)
@@ -1211,7 +1212,12 @@ where
             wdb.get_transparent_receivers(*account_uuid, true, true)
                 .map_err(ZewifImportError::Wallet)?
                 .into_iter()
-                .map(|(taddr, meta)| (taddr, (*account_uuid, meta))),
+                .filter_map(|(receiver, meta)| {
+                    receiver
+                        .legacy()
+                        .copied()
+                        .map(|address| (address, (*account_uuid, meta)))
+                }),
         );
     }
 
@@ -1305,8 +1311,13 @@ where
     exposures.sort();
 
     if !exposures.is_empty() {
-        wdb.mark_transparent_addresses_exposed(&exposures)
-            .map_err(ZewifImportError::Wallet)?;
+        wdb.mark_transparent_addresses_exposed(
+            &exposures
+                .iter()
+                .map(|(address, height)| ((*address).into(), *height))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(ZewifImportError::Wallet)?;
     }
     report.addresses_marked_exposed = exposures.len();
 
@@ -1667,6 +1678,7 @@ mod tests {
         address::Script,
         bundle::{Authorized, OutPoint, TxIn, TxOut},
     };
+    use bech32::{Bech32m, Fe32, Fe32IterExt};
     use bip0039::{English, Mnemonic};
     use incrementalmerkletree::Hashable as _;
     use std::collections::BTreeMap;
@@ -1763,25 +1775,8 @@ mod tests {
     /// A regtest network that activates every upgrade at height 1, as a typical
     /// `regtest` node does.
     fn regtest_local_network() -> LocalNetwork {
-        let one = Some(BlockHeight::from_u32(1));
-        LocalNetwork {
-            overwinter: one,
-            sapling: one,
-            blossom: one,
-            heartwood: one,
-            canopy: one,
-            nu5: one,
-            nu6: one,
-            nu6_1: one,
-            nu6_2: one,
-            nu6_3: one,
-            zsa: one,
-            orchard_mode: zcash_protocol::consensus::OrchardMode::Normal,
-            nu7: one,
-            nu8: None,
-            #[cfg(zcash_unstable = "nutachyon")]
-            nu_tachyon: None,
-        }
+        LocalNetwork::new(&[(NetworkUpgrade::Nu7, BlockHeight::from_u32(1))])
+            .expect("a single step is in activation order")
     }
 
     /// Creates an initialized empty wallet database on a regtest network.
@@ -2329,7 +2324,11 @@ mod tests {
             .unwrap();
         let exposure_at = |index: u32| {
             receivers
-                .get(&TransparentAddress::decode(&TEST_NETWORK, &addr_at(index)).unwrap())
+                .get(
+                    &TransparentAddress::decode(&TEST_NETWORK, &addr_at(index))
+                        .unwrap()
+                        .into(),
+                )
                 .expect("the address is a receiver of the imported account")
                 .exposure()
         };
@@ -2650,7 +2649,7 @@ mod tests {
             .get_transparent_receivers(report.imported_accounts[0].account_uuid, true, true)
             .unwrap();
         let exposure = receivers
-            .get(&taddr)
+            .get(&taddr.into())
             .expect("the receiver is tracked by the account")
             .exposure();
         assert!(
@@ -2712,7 +2711,7 @@ mod tests {
             .get_transparent_receivers(report.imported_accounts[0].account_uuid, true, true)
             .unwrap();
         let exposure = receivers
-            .get(&change_addr)
+            .get(&change_addr.into())
             .expect("the change address is tracked by the account")
             .exposure();
         assert!(
@@ -2903,5 +2902,32 @@ mod tests {
 
         // Nothing was committed, so the wallet has no account and no birthday.
         assert_eq!(wdb.get_wallet_birthday().unwrap(), None);
+    }
+
+    #[test]
+    fn decode_seed_fingerprint_rejects_nonzero_padding() {
+        let fp = SeedFingerprint::from_bytes([0x42; 32]);
+        let encoded = encode_seed_fp(&fp);
+        assert_eq!(decode_seed_fingerprint::<()>(&encoded).unwrap(), fp);
+
+        // 32 bytes = 256 bits -> 52 5-bit groups with 4 trailing padding bits.
+        let parsed = CheckedHrpstring::new::<Bech32m>(&encoded).unwrap();
+        let mut groups = parsed
+            .data_part_ascii_no_checksum()
+            .iter()
+            .map(|&c| Fe32::from_char(c.into()).unwrap())
+            .collect::<Vec<_>>();
+        let last = groups.last_mut().unwrap();
+        *last = Fe32::try_from(last.to_u8() | 1).unwrap();
+        let mutated: String = groups
+            .into_iter()
+            .with_checksum::<Bech32m>(&parsed.hrp())
+            .chars()
+            .collect();
+
+        assert!(matches!(
+            decode_seed_fingerprint::<()>(&mutated),
+            Err(ZewifImportError::SeedFingerprintDecoding { .. })
+        ));
     }
 }
