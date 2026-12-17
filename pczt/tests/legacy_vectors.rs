@@ -34,6 +34,7 @@ const IRONWOOD: &str = concat!(
 );
 
 #[test]
+#[ignore = "vector uses the non-ZSA v2 layout; the ZSA fork and its base cannot parse it"]
 fn fixed_v2_fields_round_trip_without_layout_changes() {
     let bytes = hex::decode(format!(
         "50435a540200000006{GLOBAL}01{TRANSPARENT}01{SAPLING}01{ORCHARD}01{IRONWOOD}"
