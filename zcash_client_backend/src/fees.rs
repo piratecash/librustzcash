@@ -5,10 +5,11 @@ use std::{
 };
 
 use ::transparent::bundle::OutPoint;
+use zcash_primitives::transaction::TxVersion;
 use zcash_primitives::transaction::fees::{
     FeeRule,
     transparent::{self, InputSize},
-    zip317::{self as prim_zip317},
+    zip317 as prim_zip317,
 };
 use zcash_protocol::{
     PoolType, ShieldedPool,
@@ -17,7 +18,9 @@ use zcash_protocol::{
     value::{BalanceError, Zatoshis},
 };
 
-use crate::data_api::{InputSource, wallet::TargetHeight};
+use crate::data_api::{
+    ChangeReceivers, InputSource, anchor_retention::PoolMigrationParams, wallet::TargetHeight,
+};
 
 pub mod common;
 #[cfg(feature = "non-standard-fees")]
@@ -31,6 +34,11 @@ pub mod zip317;
 /// An enumeration of the standard fee rules supported by the wallet backend.
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum StandardFeeRule {
+    /// The [ZIP 317] fee rule: the marginal fee in effect at the target height
+    /// ([`zip317::marginal_fee`]).
+    ///
+    /// [ZIP 317]: https://zips.z.cash/zip-0317
+    /// [`zip317::marginal_fee`]: zcash_primitives::transaction::fees::zip317::marginal_fee
     Zip317,
 }
 
@@ -48,7 +56,6 @@ impl FeeRule for StandardFeeRule {
         orchard_action_count: usize,
         ironwood_action_count: usize,
     ) -> Result<Zatoshis, Self::Error> {
-        #[allow(deprecated)]
         match self {
             Self::Zip317 => prim_zip317::FeeRule::standard().fee_required(
                 params,
@@ -64,22 +71,22 @@ impl FeeRule for StandardFeeRule {
     }
 }
 
-/// A policy that determines how change should be returned to the wallet when the net flows of a
-/// transaction under construction are fully transparent.
+/// A policy that determines whether change is returned to the transparent pool rather than to
+/// a shielded pool.
 ///
-/// This policy has no effect on transactions that have any shielded inputs or outputs; change
-/// for such transactions is always returned to a shielded pool, irrespective of the policy in
-/// use. When the flows of a transaction are fully transparent, shielding change (the default)
+/// When the flows of a transaction are fully transparent, shielding change (the default)
 /// reveals the change amount as the value of the shielded output(s) in an otherwise-transparent
 /// transaction; returning the change to the transparent pool matches the behavior of
 /// transparent-only wallets (including `zcashd`) at the cost of the change remaining unshielded.
+/// Change for a transaction with shielded inputs is always returned to a shielded pool,
+/// irrespective of the policy in use.
 ///
-/// Transparent change is currently always sent to a P2PKH address derived under the wallet
-/// account's internal scope; returning change to the originating address when spending from a
-/// P2SH (e.g. multisig) address is not yet supported. See [zcash/librustzcash#2570] for
-/// details.
+/// Transparent change is sent to the next available internal-scope (change) address of the
+/// spending account: a [BIP 44] P2PKH address, or a [ZIP 48] P2SH multisig address for an
+/// account whose viewing key has a P2SH viewing key item.
 ///
-/// [zcash/librustzcash#2570]: https://github.com/zcash/librustzcash/issues/2570
+/// [BIP 44]: https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki
+/// [ZIP 48]: https://zips.z.cash/zip-0048
 #[cfg(feature = "transparent-inputs")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TransparentChangePolicy {
@@ -89,12 +96,18 @@ pub enum TransparentChangePolicy {
     /// This is the default policy.
     #[default]
     ShieldChange,
-    /// When the net flows of the transaction are fully transparent, change is returned to the
-    /// transparent pool at an internal-scope (change) transparent address of the wallet, as
-    /// described in [BIP 44].
-    ///
-    /// [BIP 44]: https://github.com/bitcoin/bips/blob/master/bip-0044.mediawiki
+    /// When the net flows of the transaction are fully transparent and no change memo is
+    /// given, change is returned to the transparent pool.
     TransparentChangeAllowed,
+    /// When the transaction has no shielded inputs and no change memo is given, change is
+    /// returned to the transparent pool, even if the transaction has shielded outputs.
+    ///
+    /// This is the policy with which an account that has no shielded keys, such as a
+    /// [ZIP 48] multisig account, can pay shielded recipients. Unlike shielded change, it
+    /// reveals the value paid to shielded recipients.
+    ///
+    /// [ZIP 48]: https://zips.z.cash/zip-0048
+    TransparentChangeFromTransparentInputs,
 }
 
 /// `ChangeValue` represents either a proposed change output to a shielded pool
@@ -210,6 +223,43 @@ impl ChangeValue {
     }
 }
 
+/// Orchard actions in a canonical ZIP 318 crossing: the spend and its change, or a padding dummy
+/// when the note's value exactly covers the crossing and its fee.
+#[cfg(feature = "orchard")]
+const CANONICAL_CROSSING_ORCHARD_ACTIONS: usize = 2;
+
+/// Ironwood actions in a canonical ZIP 318 crossing: the single unpadded output.
+#[cfg(feature = "orchard")]
+const CANONICAL_CROSSING_IRONWOOD_ACTIONS: usize = 1;
+
+/// The canonical ZIP 318 crossing's fee under the ZIP 317 marginal fee in effect at
+/// `target_height` ([`zip317::marginal_fee`]): what the STANDARD ZIP 317 rule charges the
+/// canonical shape, 15 000 zatoshis before the fee reduction of ZIP 2009 takes effect and 3 000
+/// from then on.
+///
+/// ZIP 318 requires this exact fee. Any other value partitions the anonymity set, so a transaction
+/// paying a non-standard fee is not a canonical crossing however well its structure matches. The
+/// standard rule is used rather than the caller's: a proposal built on a fixed non-standard rule
+/// would otherwise be compared against its own fee and always agree.
+///
+/// [`zip317::marginal_fee`]: zcash_primitives::transaction::fees::zip317::marginal_fee
+#[cfg(feature = "orchard")]
+pub fn canonical_crossing_fee<P: consensus::Parameters>(
+    params: &P,
+    target_height: BlockHeight,
+) -> Result<Zatoshis, zcash_primitives::transaction::fees::zip317::FeeError> {
+    prim_zip317::FeeRule::standard().fee_required(
+        params,
+        target_height,
+        std::iter::empty::<InputSize>(),
+        std::iter::empty::<usize>(),
+        0,
+        0,
+        CANONICAL_CROSSING_ORCHARD_ACTIONS,
+        CANONICAL_CROSSING_IRONWOOD_ACTIONS,
+    )
+}
+
 /// The amount of change and fees required to make a transaction's inputs and
 /// outputs balance under a specific fee rule, as computed by a particular
 /// [`ChangeStrategy`] that is aware of that rule.
@@ -221,6 +271,55 @@ pub struct TransactionBalance {
     // A cache for the sum of proposed change and fee; we compute it on construction anyway, so we
     // cache the resulting value.
     total: Zatoshis,
+
+    // The exact number of dummy outputs in each shielded bundle this balance was costed for.
+    // `None` is retained for compatibility with callers and serialized proposals that predate
+    // explicit transaction-shape modelling.
+    dummy_outputs: Option<DummyOutputCounts>,
+}
+
+/// The number of dummy outputs in each shielded value pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DummyOutputCounts {
+    sapling: usize,
+    #[cfg(feature = "orchard")]
+    orchard: usize,
+    #[cfg(feature = "orchard")]
+    ironwood: usize,
+}
+
+impl DummyOutputCounts {
+    /// Constructs per-pool dummy-output counts.
+    pub fn new(
+        sapling: usize,
+        #[cfg(feature = "orchard")] orchard: usize,
+        #[cfg(feature = "orchard")] ironwood: usize,
+    ) -> Self {
+        Self {
+            sapling,
+            #[cfg(feature = "orchard")]
+            orchard,
+            #[cfg(feature = "orchard")]
+            ironwood,
+        }
+    }
+
+    /// Returns the number of Sapling dummy outputs.
+    pub fn sapling(&self) -> usize {
+        self.sapling
+    }
+
+    /// Returns the number of Orchard dummy outputs.
+    #[cfg(feature = "orchard")]
+    pub fn orchard(&self) -> usize {
+        self.orchard
+    }
+
+    /// Returns the number of Ironwood dummy outputs.
+    #[cfg(feature = "orchard")]
+    pub fn ironwood(&self) -> usize {
+        self.ironwood
+    }
 }
 
 impl TransactionBalance {
@@ -240,7 +339,19 @@ impl TransactionBalance {
             proposed_change,
             fee_required,
             total,
+            dummy_outputs: None,
         })
+    }
+
+    /// Records the exact dummy-output counts this balance was computed for.
+    pub fn with_dummy_outputs(mut self, dummy_outputs: DummyOutputCounts) -> Self {
+        self.dummy_outputs = Some(dummy_outputs);
+        self
+    }
+
+    /// Returns the exact dummy-output counts this balance was computed for, when recorded.
+    pub fn dummy_outputs(&self) -> Option<DummyOutputCounts> {
+        self.dummy_outputs
     }
 
     /// The change values proposed by the [`ChangeStrategy`] that computed this balance.
@@ -262,6 +373,7 @@ impl TransactionBalance {
 
 /// Errors that can occur in computing suggested change and/or fees.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChangeError<E, NoteRefT> {
     /// Insufficient inputs were provided to change selection to fund the
     /// required outputs and fees.
@@ -298,6 +410,10 @@ pub enum ChangeError<E, NoteRefT> {
         #[cfg(feature = "orchard")]
         ironwood: Vec<NoteRefT>,
     },
+    /// The change strategy would send change to a pool in which the account cannot receive
+    /// it: the account's viewing key cannot derive an address in that pool (for an ephemeral
+    /// transparent output, a P2PKH address).
+    UnsupportedChangePool(PoolType),
     /// An error occurred that was specific to the change selection strategy in use.
     StrategyError(E),
     /// The proposed bundle structure would violate bundle type construction rules.
@@ -336,6 +452,9 @@ impl<CE: fmt::Display, N: fmt::Display> fmt::Display for ChangeError<CE, N> {
                     "Insufficient funds: {} dust inputs were present, but would cost more to spend than they are worth.",
                     transparent.len() + sapling.len() + orchard_len,
                 )
+            }
+            ChangeError::UnsupportedChangePool(pool) => {
+                write!(f, "The account cannot receive change in the {pool} pool.")
             }
             ChangeError::StrategyError(err) => {
                 write!(f, "{err}")
@@ -428,12 +547,23 @@ pub struct SplitPolicy {
 }
 
 impl SplitPolicy {
+    /// The number of ZIP 317 marginal fees in the default "minimum usable note value".
+    const MIN_NOTE_VALUE_MARGINAL_FEES: u64 = 100;
+
     /// In the case that no other conditions provided by the user are available to fall back on,
-    /// a default value of [`MARGINAL_FEE`] * 100 will be used as the "minimum usable note value"
-    /// when retrieving wallet metadata.
+    /// [`MIN_NOTE_VALUE_MARGINAL_FEES`] times the ZIP 317 marginal fee in effect at
+    /// `target_height` will be used as the "minimum usable note value" when retrieving wallet
+    /// metadata.
     ///
-    /// [`MARGINAL_FEE`]: zcash_primitives::transaction::fees::zip317::MARGINAL_FEE
-    pub(crate) const MIN_NOTE_VALUE: Zatoshis = Zatoshis::const_from_u64(500000);
+    /// [`MIN_NOTE_VALUE_MARGINAL_FEES`]: Self::MIN_NOTE_VALUE_MARGINAL_FEES
+    pub(crate) fn min_note_value<P: consensus::Parameters>(
+        params: &P,
+        target_height: TargetHeight,
+    ) -> Zatoshis {
+        (prim_zip317::marginal_fee(params, target_height.into())
+            * Self::MIN_NOTE_VALUE_MARGINAL_FEES)
+            .expect("a hundred marginal fees cannot overflow")
+    }
 
     /// Constructs a new [`SplitPolicy`] that splits change to ensure the given number of spendable
     /// outputs exists within an account, each having at least the specified minimum note value.
@@ -567,22 +697,36 @@ pub trait MetaSource {
     type Error;
     type AccountId;
     type NoteRef;
+
+    /// Returns the outputs in which the given account can receive change.
+    fn change_receivers(&self, account: Self::AccountId) -> Result<ChangeReceivers, Self::Error>;
 }
 
 impl MetaSource for Infallible {
     type Error = Infallible;
     type AccountId = Infallible;
     type NoteRef = Infallible;
+
+    fn change_receivers(&self, account: Infallible) -> Result<ChangeReceivers, Infallible> {
+        match account {}
+    }
 }
 
 impl<I: InputSource> MetaSource for I {
     type Error = I::Error;
     type AccountId = I::AccountId;
     type NoteRef = I::NoteRef;
+
+    fn change_receivers(&self, account: I::AccountId) -> Result<ChangeReceivers, I::Error> {
+        self.get_change_receivers(account)
+    }
 }
 
 /// A trait that represents the ability to compute the suggested change and fees that must be paid
 /// by a transaction having a specified set of inputs and outputs.
+// Clippy 1.101 ignores the `too_many_arguments` allow on `compute_balance`, a method with
+// `#[cfg]` parameters, and requires the allow on the trait.
+#[allow(clippy::too_many_arguments)]
 pub trait ChangeStrategy {
     type FeeRule: FeeRule + Clone;
     type Error: From<<Self::FeeRule as FeeRule>::Error>;
@@ -599,10 +743,15 @@ pub trait ChangeStrategy {
     /// balance computations.
     fn fee_rule(&self) -> &Self::FeeRule;
 
+    /// Returns the policy that this change strategy applies to dust outputs.
+    fn dust_output_policy(&self) -> &DustOutputPolicy;
+
     /// Uses the provided metadata source to obtain the wallet metadata required for change
-    /// creation determinations.
-    fn fetch_wallet_meta(
+    /// creation determinations, for a transaction on the network `params` expected to be mined
+    /// at `target_height`.
+    fn fetch_wallet_meta<P: consensus::Parameters>(
         &self,
+        params: &P,
         meta_source: &Self::MetaSource,
         account: <Self::MetaSource as MetaSource>::AccountId,
         target_height: TargetHeight,
@@ -615,15 +764,19 @@ pub trait ChangeStrategy {
     /// The fee computed as part of this operation should take into account the prospective
     /// change outputs recommended by this operation. If insufficient funds are available to
     /// supply the requested outputs and required fees, implementations should return
-    /// [`ChangeError::InsufficientFunds`].
+    /// [`ChangeError::InsufficientFunds`], with a `required` value that exceeds the total
+    /// value of the inputs provided.
     ///
     /// If the inputs include notes or UTXOs that are not economic to spend in the context
     /// of this input selection, a [`ChangeError::DustInputs`] error can be returned
     /// indicating inputs that should be removed from the selection (all of which will
-    /// have value less than or equal to the marginal fee). The caller should order the
-    /// inputs from most to least preferred to spend within each pool, so that the most
+    /// have value less than or equal to the marginal fee). Every input it names must be
+    /// one of the inputs provided, and it must name at least one. The caller should order
+    /// the inputs from most to least preferred to spend within each pool, so that the most
     /// preferred ones are less likely to be indicated to remove.
     ///
+    /// - `tx_version`: the version of the transaction. The size of a transparent input, and
+    ///   therefore the fee, depends on the version.
     /// - `ironwood`: the Ironwood bundle view (behind the `orchard` feature). A V6
     ///   transaction carries a separate Ironwood bundle, distinct from `orchard`,
     ///   with its own action count; pass an empty view when nothing targets the
@@ -643,6 +796,9 @@ pub trait ChangeStrategy {
         &self,
         params: &P,
         target_height: TargetHeight,
+        tx_version: TxVersion,
+        anchor_height: BlockHeight,
+        zip318: &PoolMigrationParams,
         transparent_inputs: &[impl transparent::InputView],
         transparent_outputs: &[impl transparent::OutputView],
         sapling: &impl sapling::BundleView<NoteRefT>,
@@ -655,24 +811,155 @@ pub trait ChangeStrategy {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use ::transparent::bundle::{OutPoint, TxOut};
-    use zcash_primitives::transaction::fees::transparent;
-    use zcash_protocol::value::Zatoshis;
+    use core::iter;
+
+    use ::transparent::{
+        address::TransparentAddress,
+        bundle::{OutPoint, TxOut},
+    };
+    use zcash_keys::keys::UnifiedSpendingKey;
+    use zcash_primitives::transaction::{
+        TxVersion,
+        fees::{
+            FeeRule as _,
+            transparent::{self, InputSize},
+            zip317::{GRACE_ACTIONS, minimum_fee},
+        },
+    };
+    use zcash_protocol::{
+        consensus::{Network, NetworkUpgrade, Parameters},
+        value::Zatoshis,
+    };
+
+    use crate::{
+        data_api::{ChangeReceivers, testing::pool::nu7_activating_network},
+        fees::{SplitPolicy, StandardFeeRule, zip317::Zip317FeeRule as _},
+    };
+
+    #[cfg(feature = "orchard")]
+    use zcash_primitives::transaction::fees::zip317::marginal_fee;
+
+    /// The seed of the account of [`all_change_receivers`].
+    const ALL_RECEIVERS_SEED: [u8; 32] = [0; 32];
+
+    /// Returns the change receivers of an account that has a key in every pool.
+    pub(crate) fn all_change_receivers() -> ChangeReceivers {
+        ChangeReceivers::from_uivk(
+            &UnifiedSpendingKey::from_seed(
+                &Network::TestNetwork,
+                &ALL_RECEIVERS_SEED,
+                zip32::AccountId::ZERO,
+            )
+            .unwrap()
+            .to_unified_full_viewing_key()
+            .to_unified_incoming_viewing_key(),
+        )
+    }
+
+    /// The standard rule, the marginal fee it exposes, and the canonical ZIP 318 crossing fee all
+    /// follow the ZIP 317 schedule at the target height. The literal values are deliberate pins:
+    /// a change to the marginal fee or to the canonical shape surfaces here rather than silently
+    /// reclassifying transactions.
+    #[test]
+    fn zip317_rule_charges_fee_in_effect_at_target_height() {
+        /// The marginal fee before the fee reduction of ZIP 2009 takes effect.
+        const PRE_REDUCTION_MARGINAL_FEE: Zatoshis = Zatoshis::const_from_u64(5_000);
+        /// The marginal fee from the fee reduction onward.
+        const REDUCED_MARGINAL_FEE: Zatoshis = Zatoshis::const_from_u64(1_000);
+
+        // On a regtest network the fee reduction takes effect at NU7 activation.
+        let network = nu7_activating_network();
+        let from = network
+            .activation_height(NetworkUpgrade::Nu7)
+            .expect("the test network activates NU7");
+        let before = from - 1;
+
+        // A transaction of exactly `GRACE_ACTIONS` Orchard actions pays the minimum fee at
+        // either side of the boundary.
+        let fee_at = |height| {
+            StandardFeeRule::Zip317
+                .fee_required(
+                    &network,
+                    height,
+                    iter::empty::<InputSize>(),
+                    iter::empty::<usize>(),
+                    0,
+                    0,
+                    GRACE_ACTIONS,
+                    0,
+                )
+                .expect("a valid input to the ZIP 317 rule")
+        };
+        assert_eq!(fee_at(before), minimum_fee(&network, before));
+        assert_eq!(u64::from(fee_at(before)), 10_000);
+        assert_eq!(fee_at(from), minimum_fee(&network, from));
+        assert_eq!(u64::from(fee_at(from)), 2_000);
+
+        assert_eq!(
+            StandardFeeRule::Zip317.marginal_fee(&network, before.into()),
+            PRE_REDUCTION_MARGINAL_FEE
+        );
+        assert_eq!(
+            StandardFeeRule::Zip317.marginal_fee(&network, from.into()),
+            REDUCED_MARGINAL_FEE
+        );
+
+        // The default minimum usable note value is a hundred marginal fees.
+        assert_eq!(
+            u64::from(SplitPolicy::min_note_value(&network, before.into())),
+            500_000
+        );
+        assert_eq!(
+            u64::from(SplitPolicy::min_note_value(&network, from.into())),
+            100_000
+        );
+
+        #[cfg(feature = "orchard")]
+        {
+            /// The number of logical actions in a canonical ZIP 318 crossing: two Orchard
+            /// actions plus one unpadded Ironwood action, which together exceed the grace
+            /// allowance.
+            const CANONICAL_CROSSING_ACTIONS: u64 = 3;
+
+            let crossing_fee = |height| {
+                super::canonical_crossing_fee(&network, height)
+                    .expect("the canonical shape is a valid input to the ZIP 317 rule")
+            };
+            assert_eq!(
+                crossing_fee(before),
+                (marginal_fee(&network, before) * CANONICAL_CROSSING_ACTIONS).unwrap()
+            );
+            assert_eq!(u64::from(crossing_fee(before)), 15_000);
+            assert_eq!(
+                crossing_fee(from),
+                (marginal_fee(&network, from) * CANONICAL_CROSSING_ACTIONS).unwrap()
+            );
+            assert_eq!(u64::from(crossing_fee(from)), 3_000);
+        }
+    }
 
     use super::sapling;
 
     #[derive(Debug)]
     pub(crate) struct TestTransparentInput {
         pub outpoint: OutPoint,
-        pub coin: TxOut,
+        pub coin: TxOut<Zatoshis>,
     }
 
     impl transparent::InputView for TestTransparentInput {
         fn outpoint(&self) -> &OutPoint {
             &self.outpoint
         }
-        fn coin(&self) -> &TxOut {
-            &self.coin
+        fn value(&self) -> Zatoshis {
+            self.coin.value()
+        }
+        fn serialized_size(&self, version: TxVersion) -> InputSize {
+            match self.coin.recipient_address() {
+                Some(TransparentAddress::PublicKeyHash(_)) => {
+                    InputSize::Legacy(transparent::standard_p2pkh_input_size(version))
+                }
+                _ => InputSize::Unknown(self.outpoint.clone()),
+            }
         }
     }
 

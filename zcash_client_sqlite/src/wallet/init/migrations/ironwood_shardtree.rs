@@ -13,12 +13,14 @@ use zcash_protocol::consensus::{self, BlockHeight, NetworkUpgrade};
 use super::{orchard_shardtree, wallet_summaries};
 use crate::wallet::{chain_tip_height, init::WalletMigrationError, scanning::priority_code};
 
-pub(super) const MIGRATION_ID: Uuid = Uuid::from_u128(0x1f5420e3_f8a0_4afd_a9e5_e20fc6fae271);
+/// This migration adds tables to the wallet database that are needed to persist Ironwood note
+/// commitment tree data using the `shardtree` crate.
+pub const MIGRATION_ID: Uuid = Uuid::from_u128(0x1f5420e3_f8a0_4afd_a9e5_e20fc6fae271);
 
 // Depends on `orchard_shardtree` (the Ironwood tree tables mirror the Orchard ones) and on
 // `wallet_summaries` (which adds the `blocks` output/action-count columns), so the Ironwood
 // block-metadata columns append after all existing `blocks` columns.
-const DEPENDENCIES: &[Uuid] = &[
+pub(super) const DEPENDENCIES: &[Uuid] = &[
     orchard_shardtree::MIGRATION_ID,
     wallet_summaries::MIGRATION_ID,
 ];
@@ -255,7 +257,10 @@ mod tests {
     use rusqlite::Connection;
     use schemerz_rusqlite::RusqliteMigration;
     use zcash_client_backend::data_api::scanning::ScanPriority;
-    use zcash_protocol::{consensus::BlockHeight, local_consensus::LocalNetwork};
+    use zcash_protocol::{
+        consensus::{BlockHeight, NetworkUpgrade},
+        local_consensus::LocalNetwork,
+    };
 
     use crate::wallet::init::migrations::tests::test_migrate;
     use crate::wallet::scanning::priority_code;
@@ -307,20 +312,11 @@ mod tests {
 
         let tx = conn.transaction().unwrap();
         super::Migration {
-            params: LocalNetwork {
-                overwinter: Some(BlockHeight::from_u32(1)),
-                sapling: Some(activation),
-                blossom: Some(activation),
-                heartwood: Some(activation),
-                canopy: Some(activation),
-                nu5: Some(activation),
-                nu6: None,
-                nu6_1: None,
-                nu6_2: None,
-                nu6_3: Some(activation),
-                #[cfg(zcash_unstable = "nu7")]
-                nu7: None,
-            },
+            params: LocalNetwork::new(&[
+                (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
+                (NetworkUpgrade::Nu6_3, activation),
+            ])
+            .expect("the activation heights are in activation order"),
         }
         .up(&tx)
         .unwrap();

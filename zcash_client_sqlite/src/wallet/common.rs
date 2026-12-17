@@ -12,10 +12,10 @@ use zcash_client_backend::{
     },
     wallet::ReceivedNote,
 };
-use zcash_primitives::transaction::{TxId, builder::DEFAULT_TX_EXPIRY_DELTA, fees::zip317};
+use zcash_primitives::transaction::{TxId, fees::zip317};
 use zcash_protocol::{
     PoolType, ShieldedPool,
-    consensus::{self, BlockHeight},
+    consensus::{self, BlockHeight, BranchId, UPGRADES_IN_ORDER, default_tx_expiry_delta},
     value::{BalanceError, Zatoshis},
 };
 
@@ -23,8 +23,13 @@ use crate::{
     AccountUuid, ReceivedNoteId, SAPLING_TABLES_PREFIX,
     error::SqliteClientError,
     wallet::{
-        get_anchor_height, pool_code,
-        scanning::{parse_priority_code, priority_code},
+        get_anchor_height,
+        locking::{
+            locked_tier_expr, output_eligible_condition, overridable_owners_rarray,
+            push_lock_params,
+        },
+        pool_code,
+        scanning::priority_code,
     },
 };
 
@@ -92,6 +97,53 @@ pub(crate) fn table_constants<E: ErrUnsupportedPool>(
     }
 }
 
+/// Generates an SQL expression for the default expiry delta of a transaction that targets the
+/// height given by the SQL expression `height`.
+///
+/// The result is the [`default_tx_expiry_delta`] for the consensus branch that `params` puts in
+/// effect at that height.
+pub(crate) fn default_tx_expiry_delta_sql<P: consensus::Parameters>(
+    params: &P,
+    height: &str,
+) -> String {
+    let base_delta = default_tx_expiry_delta(BranchId::Sprout);
+
+    let mut activation_heights = UPGRADES_IN_ORDER
+        .iter()
+        .filter_map(|nu| params.activation_height(*nu))
+        .collect::<Vec<_>>();
+    activation_heights.sort();
+    activation_heights.dedup();
+
+    // Each entry is a height at which the default delta changes, and the delta from that height.
+    let mut delta_changes = vec![];
+    let mut current_delta = base_delta;
+    for activation_height in activation_heights {
+        let delta = default_tx_expiry_delta(BranchId::for_height(params, activation_height));
+        if delta != current_delta {
+            delta_changes.push((activation_height, delta));
+            current_delta = delta;
+        }
+    }
+
+    if delta_changes.is_empty() {
+        base_delta.to_string()
+    } else {
+        let arms = delta_changes
+            .iter()
+            .rev()
+            .map(|(activation_height, delta)| {
+                format!(
+                    "WHEN {height} >= {} THEN {delta}",
+                    u32::from(*activation_height)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!("(CASE {arms} ELSE {base_delta} END)")
+    }
+}
+
 /// Generates an SQL condition that a transaction is unexpired.
 ///
 /// # Usage requirements
@@ -100,13 +152,15 @@ pub(crate) fn table_constants<E: ErrUnsupportedPool>(
 /// - The parent is responsible for enclosing this condition in parentheses as appropriate.
 ///
 /// If the wallet doesn't know an actual mined height or expiry height for a transaction, it will
-/// be treated as unexpired _only_ if we just observed it in the last DEFAULT_TX_EXPIRY_DELTA
-/// blocks, guessing that the wallet creating the transaction used the same expiry delta as our
+/// be treated as unexpired _only_ if we observed it within the default expiry delta for the height
+/// at which we first observed it, guessing that the wallet creating the transaction used that
 /// default. If our guess is wrong (and the wallet used a larger expiry delta or disabled expiry),
 /// then the transaction will be treated as unexpired when it shouldn't be for as long as it takes
 /// this wallet to either observe the transaction being mined, or enhance it to learn its expiry
 /// height.
-pub(crate) fn tx_unexpired_condition(tx: &str) -> String {
+pub(crate) fn tx_unexpired_condition<P: consensus::Parameters>(params: &P, tx: &str) -> String {
+    let default_expiry_delta =
+        default_tx_expiry_delta_sql(params, &format!("{tx}.min_observed_height"));
     format!(
         r#"
         {tx}.mined_height < :target_height  -- the transaction is mined
@@ -114,7 +168,7 @@ pub(crate) fn tx_unexpired_condition(tx: &str) -> String {
         OR {tx}.expiry_height >= :target_height  -- the tx is unexpired
         OR (
             {tx}.expiry_height IS NULL -- the expiry height is unknown
-            AND {tx}.min_observed_height + {DEFAULT_TX_EXPIRY_DELTA} >= :target_height
+            AND {tx}.min_observed_height + {default_expiry_delta} >= :target_height
         )
         "#
     )
@@ -127,7 +181,10 @@ pub(crate) fn tx_unexpired_condition(tx: &str) -> String {
 ///   query is being performed.
 /// - The parent must provide `:target_height` as a named argument.
 /// - The parent is responsible for enclosing this condition in parentheses as appropriate.
-pub(crate) fn spent_notes_clause(table_prefix: &str) -> String {
+pub(crate) fn spent_notes_clause<P: consensus::Parameters>(
+    params: &P,
+    table_prefix: &str,
+) -> String {
     format!(
         r#"
         SELECT rns.{table_prefix}_received_note_id
@@ -135,177 +192,7 @@ pub(crate) fn spent_notes_clause(table_prefix: &str) -> String {
         JOIN transactions stx ON stx.id_tx = rns.transaction_id
         WHERE {}
         "#,
-        tx_unexpired_condition("stx")
-    )
-}
-
-/// Generates the SQL condition under which an output is eligible for selection, given the
-/// active [`LockFilter`].
-///
-/// An output is *locked for selection* when its `lock_expiry_height` is set and greater than or
-/// equal to the target height; equivalently, it becomes selectable again once the target height
-/// has advanced strictly beyond its `lock_expiry_height`. This matches the
-/// [`WalletWrite::lock_outputs`] contract, which prevents selection "at any height less than or
-/// equal to" the lock expiry height, and is the exact complement of the locked-balance condition
-/// (`lock_expiry_height >= target_height`) used in balance computation.
-///
-/// - [`LockFilter::Unfiltered`] admits every output: the fragment is the constant `1`, so neither
-///   `:target_height` nor `:overridable_owners` is referenced on account of the lock filter and
-///   neither must be bound for its sake.
-/// - [`LockFilter::Policy`] admits an output when it carries no lock, when its lock has expired as
-///   of `:target_height`, or when its `lock_owner` is one of the policy's overridable owners. For
-///   [`LockedInputPolicy::Exclude`] the overridable-owner set is empty, so the `IN rarray(...)`
-///   term is always false and only unlocked outputs are eligible; for the preference variants the
-///   set carries the owners whose locks may be drawn upon. An output locked by any other owner is
-///   never eligible.
-///
-/// # Usage requirements
-/// - `tbl` must be set to the SQL alias for the received notes/outputs table.
-/// - Under a [`LockFilter::Policy`] the parent must provide `:target_height` and must bind
-///   `:overridable_owners` to the rarray produced by [`overridable_owners_rarray`]. Under
-///   [`LockFilter::Unfiltered`] neither is referenced by this fragment, and (rusqlite rejecting an
-///   unused named parameter) `:overridable_owners` must not be bound for its sake.
-///
-/// [`WalletWrite::lock_outputs`]: zcash_client_backend::data_api::WalletWrite::lock_outputs
-/// [`LockedInputPolicy::Exclude`]: zcash_client_backend::data_api::wallet::input_selection::LockedInputPolicy::Exclude
-pub(crate) fn output_eligible_condition(lock_filter: LockFilter<'_>, tbl: &str) -> String {
-    match lock_filter {
-        LockFilter::Unfiltered => "1".to_string(),
-        LockFilter::Policy(_) => format!(
-            "{tbl}.lock_expiry_height IS NULL \
-             OR {tbl}.lock_expiry_height < :target_height \
-             OR {tbl}.lock_owner IN rarray(:overridable_owners)"
-        ),
-    }
-}
-
-/// Builds the `:overridable_owners` rarray for the given [`LockFilter`]: the byte strings of the
-/// lock owners whose locked outputs the filter's policy admits.
-///
-/// The set is empty under [`LockFilter::Unfiltered`] (which does not reference the parameter) and
-/// under [`LockedInputPolicy::Exclude`] (which admits no locked owner). The returned `Rc` must be
-/// kept alive and bound by reference for the duration of the query, following the same pattern as
-/// the `:exclude` rarray.
-///
-/// [`LockedInputPolicy::Exclude`]: zcash_client_backend::data_api::wallet::input_selection::LockedInputPolicy::Exclude
-pub(crate) fn overridable_owners_rarray(lock_filter: LockFilter<'_>) -> Rc<Vec<Value>> {
-    let owners = match lock_filter {
-        LockFilter::Unfiltered => Vec::new(),
-        LockFilter::Policy(policy) => policy
-            .overridable_owners()
-            .iter()
-            .map(|owner| Value::from(owner.as_bytes().to_vec()))
-            .collect(),
-    };
-    Rc::new(owners)
-}
-
-/// Appends the lock-filter-dependent named parameters that [`output_eligible_condition`]
-/// references to a selection query's parameter list.
-///
-/// This is the single source of truth pairing the eligibility SQL with its bindings: it binds
-/// `:overridable_owners` (to the `overridable_owners` rarray from [`overridable_owners_rarray`],
-/// which must outlive the query) exactly when the fragment references it, i.e. under a
-/// [`LockFilter::Policy`]. Because rusqlite rejects a provided-but-unreferenced named parameter,
-/// keeping this in lockstep with [`output_eligible_condition`] in one place — rather than repeating
-/// the `matches!` and the `:overridable_owners` literal at each call site — prevents the SQL and
-/// its bindings from silently drifting apart.
-///
-/// `:target_height` is deliberately NOT handled here: every query that uses the eligibility
-/// fragment also references `:target_height` independently of the lock filter (via
-/// `spent_notes_clause` / `tx_unexpired_condition` and the like), so it is always present in the
-/// SQL and is bound unconditionally by the caller.
-pub(crate) fn push_lock_params<'a>(
-    params: &mut Vec<(&'a str, &'a dyn ToSql)>,
-    lock_filter: LockFilter<'_>,
-    overridable_owners: &'a Rc<Vec<Value>>,
-) {
-    if matches!(lock_filter, LockFilter::Policy(_)) {
-        params.push((":overridable_owners", overridable_owners as &dyn ToSql));
-    }
-}
-
-/// Returns the tier-preference sort key `(<lock tier>) ASC|DESC` for a [`LockFilter`] that prefers
-/// one lock tier over the other, or `None` when no tier preference applies
-/// ([`LockedInputPolicy::Exclude`] and [`LockFilter::Unfiltered`], which draw on a single admitted
-/// tier or apply no lock filtering).
-///
-/// The tier expression evaluates to `1` for an output that is locked for selection as of
-/// `:target_height` and `0` otherwise. [`LockedInputPolicy::PreferUnlocked`] sorts it ascending
-/// (unlocked first) and [`LockedInputPolicy::PreferLocked`] descending (owned-locked first).
-/// Because a [`LockFilter::Policy`] `WHERE` clause (see [`output_eligible_condition`]) has already
-/// excluded foreign-owner locks, the `1` tier contains only owned-locked outputs.
-///
-/// This key is a *preference* over an eligible set: callers must combine it with the existing
-/// within-tier ordering (age or value) as a secondary key so that ordering is preserved within
-/// each tier.
-///
-/// # Usage requirements
-/// - `tbl` must be set to the SQL alias for the received notes/outputs table.
-/// - When this returns `Some(_)`, the parent must provide `:target_height`.
-///
-/// [`LockedInputPolicy::Exclude`]: zcash_client_backend::data_api::wallet::input_selection::LockedInputPolicy::Exclude
-/// [`LockedInputPolicy::PreferUnlocked`]: zcash_client_backend::data_api::wallet::input_selection::LockedInputPolicy::PreferUnlocked
-/// [`LockedInputPolicy::PreferLocked`]: zcash_client_backend::data_api::wallet::input_selection::LockedInputPolicy::PreferLocked
-pub(crate) fn locked_tier_order_key(lock_filter: LockFilter<'_>, tbl: &str) -> Option<String> {
-    match lock_filter {
-        LockFilter::Policy(policy) if policy.admits_locked() => {
-            let direction = if policy.prefers_locked() {
-                "DESC"
-            } else {
-                "ASC"
-            };
-            Some(format!(
-                "(CASE WHEN {tbl}.lock_expiry_height IS NOT NULL \
-                  AND {tbl}.lock_expiry_height >= :target_height THEN 1 ELSE 0 END) {direction}"
-            ))
-        }
-        _ => None,
-    }
-}
-
-/// Generates the SQL condition under which an output's lock may be (re)acquired.
-///
-/// A lock may be taken when no lock exists (`lock_expiry_height IS NULL`), when the existing
-/// lock has expired as of the chain tip (`lock_expiry_height <= :chain_tip`), or when the
-/// existing lock is held by the requesting owner (`lock_owner = :owner`), which makes
-/// re-locking by the same owner idempotent. Because balance and selection evaluate lock state
-/// against `target_height = chain_tip + 1`, "expired as of the chain tip" (`h <= chain_tip`)
-/// is exactly "not locked for selection" (`h < target_height`): a lock can never be stolen by
-/// a DIFFERENT owner while the output is still excluded from selection.
-///
-/// When the chain tip is unknown, `:chain_tip` binds to SQL NULL and the expiry comparison
-/// evaluates to NULL (falsy), so only outputs with no existing lock, or whose lock the
-/// requesting owner already holds, can be locked; a foreign lock cannot be judged expired
-/// without a height to compare against.
-///
-/// # Usage requirements
-/// - This condition uses the bare `lock_expiry_height` and `lock_owner` column names, so it
-///   must be used in a single-table statement (such as the `UPDATE`s in `lock_outputs`).
-/// - The parent must provide `:chain_tip` (possibly NULL) and `:owner` as named arguments.
-pub(crate) fn output_lockable_condition() -> &'static str {
-    "lock_expiry_height IS NULL OR lock_expiry_height <= :chain_tip OR lock_owner = :owner"
-}
-
-fn unscanned_tip_exists(
-    conn: &Connection,
-    anchor_height: BlockHeight,
-    table_prefix: &'static str,
-) -> Result<bool, rusqlite::Error> {
-    // v_sapling_shard_unscanned_ranges only returns ranges ending on or after wallet birthday, so
-    // we don't need to refer to the birthday in this query.
-    conn.query_row(
-        &format!(
-            "SELECT EXISTS (
-                 SELECT 1 FROM v_{table_prefix}_shard_unscanned_ranges range
-                 WHERE range.block_range_start <= :anchor_height
-                 AND :anchor_height BETWEEN
-                    range.subtree_start_height
-                    AND IFNULL(range.subtree_end_height, :anchor_height)
-             )"
-        ),
-        named_params![":anchor_height": u32::from(anchor_height),],
-        |row| row.get::<_, bool>(0),
+        tx_unexpired_condition(params, "stx")
     )
 }
 
@@ -428,7 +315,7 @@ where
              AND rn.id NOT IN ({}) -- the note is unspent
              AND ({}) -- the note is eligible under the lock filter
              GROUP BY rn.id",
-            spent_notes_clause(table_prefix),
+            spent_notes_clause(params, table_prefix),
             output_eligible_condition(lock_filter, "rn"),
         ),
         &sql_params[..],
@@ -476,6 +363,136 @@ impl NoteRequest {
     }
 }
 
+/// Returns whether the wallet's shardtree has a frontier at the given anchor height for
+/// the specified pool — i.e. whether a tree-state checkpoint exists from which a witness
+/// against this anchor can be reconstructed.
+///
+/// After a deep rewind that drops the chain tip below the lowest surviving tree
+/// checkpoint, no checkpoint exists at the anchor height and the wallet treats the
+/// anchor as unavailable for spendability purposes. A pool that this build does not support
+/// has no tree, so its anchor is unavailable.
+pub(crate) fn anchor_frontier_available(
+    conn: &Connection,
+    anchor_height: BlockHeight,
+    protocol: ShieldedPool,
+) -> Result<bool, SqliteClientError> {
+    let table_prefix = match protocol {
+        ShieldedPool::Sapling => SAPLING_TABLES_PREFIX,
+        #[cfg(feature = "orchard")]
+        ShieldedPool::Orchard => ORCHARD_TABLES_PREFIX,
+        #[cfg(feature = "orchard")]
+        ShieldedPool::Ironwood => IRONWOOD_TABLES_PREFIX,
+        #[cfg(not(feature = "orchard"))]
+        ShieldedPool::Orchard | ShieldedPool::Ironwood => return Ok(false),
+    };
+    Ok(
+        super::commitment_tree::get_checkpoint(conn, table_prefix, anchor_height)
+            .map_err(|e| {
+                SqliteClientError::CommitmentTree(shardtree::error::ShardTreeError::Storage(e))
+            })?
+            .is_some(),
+    )
+}
+
+/// The conditions of the spendability rule that hold or fail for every note of one pool at once,
+/// at one anchor height. [`note_spendable_at_anchor_condition`] reads them from its
+/// `:prunable_window_scanned` and `:anchor_available` parameters.
+pub(crate) struct AnchorConditions {
+    /// No `scan_queue` range above `Scanned` priority overlaps the chain-tip pruning window at or
+    /// below the anchor height that the confirmations policy implies at the chain tip.
+    pub(crate) prunable_window_scanned: bool,
+    /// The pool's note commitment tree holds a checkpoint at the anchor height.
+    pub(crate) anchor_available: bool,
+}
+
+impl AnchorConditions {
+    /// Reads the conditions for `protocol`, for a transaction at `target_height` under
+    /// `confirmations_policy` that uses `anchor_height`. With no anchor height, the anchor is not
+    /// available. With no known chain tip, the pruning window is not scanned.
+    pub(crate) fn read(
+        conn: &Connection,
+        target_height: TargetHeight,
+        confirmations_policy: ConfirmationsPolicy,
+        anchor_height: Option<BlockHeight>,
+        protocol: ShieldedPool,
+    ) -> Result<Self, SqliteClientError> {
+        let policy_anchor = target_height.saturating_sub(u32::from(confirmations_policy.trusted()));
+        let prunable_window_scanned = match super::chain_tip_height(conn)? {
+            Some(chain_tip) => {
+                super::scanning::prunable_window_fully_scanned(conn, chain_tip, policy_anchor)?
+            }
+            None => false,
+        };
+        let anchor_available = match anchor_height {
+            Some(height) => anchor_frontier_available(conn, height, protocol)?,
+            None => false,
+        };
+        Ok(AnchorConditions {
+            prunable_window_scanned,
+            anchor_available,
+        })
+    }
+}
+
+/// Returns the SQL condition that a note is spendable at the anchor height `a` bound to
+/// `:anchor_height`, apart from its confirmations. A note is spendable when this condition holds
+/// and the note has met its confirmations-policy threshold, which
+/// [`ConfirmationsPolicy::confirmations_until_spendable`] decides.
+///
+/// The condition ranges over a received-notes row `rn`, its transaction `t`, and its shard row
+/// `shard`; the columns of `shard` are `NULL` when the wallet holds no row for the note's shard.
+/// The parameters `:prunable_window_scanned` and `:anchor_available` take the
+/// [`AnchorConditions`] for the note's pool. The condition holds when all of these hold:
+///
+/// 1. **Settled height set.** `rn.witness_settled_height` (`s`) is set: every block after the
+///    note's own block, through `s`, has been scanned.
+/// 2. **Pruning window scanned through the policy anchor.** No `scan_queue` range above
+///    `Scanned` priority overlaps the chain-tip pruning window at or below the anchor height the
+///    confirmations policy implies at the chain tip. This proves the hash chain intact from the
+///    bottom of the window through the anchor. A tip extension above that anchor, which is not
+///    yet scanned, cannot take part in a witness at the anchor and does not block.
+/// 3. **Anchor frontier available.** The note commitment tree holds a checkpoint at `a`.
+/// 4. **Mined at or below the anchor.** The note's block is at or below `a`, so the note is in
+///    the tree at `a`.
+/// 5. **Witness region scanned.** The note's witness at `a` needs every leaf to the note's right
+///    within its shard, through the end of block `min(a, E)`, where `E` is the shard's end height
+///    (unbounded while the shard is open). The frontier inserted when the note's block was
+///    scanned supplies the leaves to its left. Either `s >= min(a, E)`, or no `scan_queue` range
+///    above `Scanned` priority overlaps `(s, min(a, E)]`.
+///
+/// The blocks that check 5 reads lie above the note's own block, which is at or above the wallet
+/// birthday, so by the invariants of [`TABLE_SCAN_QUEUE`](super::db::TABLE_SCAN_QUEUE), a block
+/// that no range above `Scanned` priority covers is scanned.
+///
+/// The condition is `NULL` or false when `:anchor_height` is `NULL`.
+pub(crate) fn note_spendable_at_anchor_condition() -> String {
+    format!(
+        "(rn.witness_settled_height IS NOT NULL
+          AND :prunable_window_scanned = 1
+          AND :anchor_available = 1
+          AND t.block <= :anchor_height
+          AND {})",
+        note_witness_region_scanned_condition(),
+    )
+}
+
+/// Returns the SQL condition for check 5 of [`note_spendable_at_anchor_condition`], over the same
+/// rows and parameters. The condition holds when `rn.witness_settled_height` or `:anchor_height`
+/// is `NULL`; the other checks decide those cases.
+fn note_witness_region_scanned_condition() -> String {
+    let region_end = "MIN(:anchor_height, IFNULL(shard.subtree_end_height, :anchor_height))";
+    format!(
+        "(rn.witness_settled_height >= {region_end}
+          OR NOT EXISTS (
+              SELECT 1 FROM scan_queue q
+              WHERE q.priority > {scanned}
+                AND q.block_range_end > rn.witness_settled_height + 1
+                AND q.block_range_start <= {region_end}
+          ))",
+        scanned = priority_code(&ScanPriority::Scanned),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select_spendable_notes<P: consensus::Parameters, F, Note>(
     conn: &Connection,
@@ -520,6 +537,7 @@ where
             params,
             account,
             zats,
+            ValueSelection::Accumulate,
             target_height,
             anchor_height,
             confirmations_policy,
@@ -530,13 +548,62 @@ where
         ),
     }
 }
-/// Selects all the unspent notes with value greater than [`zip317::MARGINAL_FEE`] and for the
-/// specified shielded protocols from a given account, excepting any explicitly excluded note
-/// identifiers.
+
+/// Selects the single OLDEST spendable note of the given protocol whose value alone is at least
+/// `value`, or `None` when no single eligible note covers it. Age is the note's commitment tree
+/// position, which is assigned in strict chain order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_single_spendable_note<P: consensus::Parameters, F, Note>(
+    conn: &Connection,
+    params: &P,
+    account: AccountUuid,
+    value: Zatoshis,
+    target_height: TargetHeight,
+    confirmations_policy: ConfirmationsPolicy,
+    exclude: &[ReceivedNoteId],
+    protocol: ShieldedPool,
+    to_spendable_note: F,
+    lock_filter: LockFilter<'_>,
+) -> Result<Option<ReceivedNote<ReceivedNoteId, Note>>, SqliteClientError>
+where
+    F: Fn(
+        &P,
+        ShieldedPool,
+        &Row,
+    ) -> Result<Option<ReceivedNote<ReceivedNoteId, Note>>, SqliteClientError>,
+{
+    let Some(anchor_height) =
+        get_anchor_height(conn, target_height, confirmations_policy.trusted())?
+    else {
+        return Ok(None);
+    };
+
+    Ok(select_spendable_notes_matching_value(
+        conn,
+        params,
+        account,
+        value,
+        ValueSelection::SingleCovering,
+        target_height,
+        anchor_height,
+        confirmations_policy,
+        exclude,
+        protocol,
+        &to_spendable_note,
+        lock_filter,
+    )?
+    .into_iter()
+    .next())
+}
+
+/// Selects all the unspent notes with value greater than the ZIP 317 marginal fee in effect at
+/// the target height ([`zip317::marginal_fee`]) and for the specified shielded protocols from a
+/// given account, excepting any explicitly excluded note identifiers.
 ///
 /// Implementation details:
 ///
-/// - Notes with individual value *below* the ``MARGINAL_FEE`` will be ignored
+/// - Notes with individual value at or below the ZIP 317 marginal fee in effect at the target
+///   height will be ignored
 /// - Note spendability is determined using the `target_height`. If the note is mined at a height
 ///   greater than or equal to the target height, it will still be returned by this query.
 /// - The `to_received_note` function is expected to return `Ok(None)` in the case that spending
@@ -565,6 +632,7 @@ where
         table_prefix,
         output_index_col,
         note_reconstruction_cols,
+        shard_height,
         ..
     } = table_constants::<SqliteClientError>(protocol)?;
 
@@ -575,17 +643,15 @@ where
              rn.diversifier, rn.value, {note_reconstruction_cols}, rn.commitment_tree_position,
              accounts.ufvk as ufvk, rn.recipient_key_scope,
              t.block AS mined_height,
-             scan_state.max_priority,
-             rn.witness_stabilized,
+             {} AS spendable_at_anchor,
              IFNULL(t.trust_status, 0) AS trust_status,
              MAX(tt.mined_height) AS max_shielding_input_height,
              MIN(IFNULL(tt.trust_status, 0)) AS min_shielding_input_trust
          FROM {table_prefix}_received_notes rn
          INNER JOIN accounts ON accounts.id = rn.account_id
          INNER JOIN transactions t ON t.id_tx = rn.transaction_id
-         LEFT OUTER JOIN v_{table_prefix}_shards_scan_state scan_state
-            ON rn.commitment_tree_position >= scan_state.start_position
-            AND rn.commitment_tree_position < scan_state.end_position_exclusive
+         LEFT OUTER JOIN {table_prefix}_tree_shards shard
+            ON shard.shard_index = rn.commitment_tree_position >> {shard_height}
          LEFT OUTER JOIN transparent_received_output_spends ros
             ON ros.transaction_id = t.id_tx
          LEFT OUTER JOIN transparent_received_outputs tro
@@ -603,8 +669,9 @@ where
          AND rn.id NOT IN ({})  -- the note is unspent
          AND ({}) -- the note is eligible under the lock filter
          GROUP BY rn.id",
-        tx_unexpired_condition("t"),
-        spent_notes_clause(table_prefix),
+        note_spendable_at_anchor_condition(),
+        tx_unexpired_condition(params, "t"),
+        spent_notes_clause(params, table_prefix),
         output_eligible_condition(lock_filter, "rn")
     ))?;
 
@@ -620,13 +687,28 @@ where
         .collect();
     let excluded_ptr = Rc::new(excluded);
 
+    // For `NoteRequest::Unspent` there is no anchor, so no note is spendable at one; the
+    // request returns every unspent note regardless.
+    let anchor_conditions = AnchorConditions::read(
+        conn,
+        target_height,
+        confirmations_policy,
+        note_request.anchor_height(),
+        protocol,
+    )?;
     let account_uuid = account.0;
     let target_height_arg = u32::from(target_height);
-    let min_value = u64::from(zip317::MARGINAL_FEE);
+    let anchor_height_arg = note_request.anchor_height().map(u32::from);
+    let prunable_window_scanned_arg = i64::from(anchor_conditions.prunable_window_scanned);
+    let anchor_available_arg = i64::from(anchor_conditions.anchor_available);
+    let min_value = u64::from(zip317::marginal_fee(params, target_height.into()));
     let overridable_owners = overridable_owners_rarray(lock_filter);
     let mut sql_params: Vec<(&str, &dyn ToSql)> = vec![
         (":account_uuid", &account_uuid),
         (":target_height", &target_height_arg),
+        (":anchor_height", &anchor_height_arg),
+        (":prunable_window_scanned", &prunable_window_scanned_arg),
+        (":anchor_available", &anchor_available_arg),
         (":exclude", &excluded_ptr),
         (":min_value", &min_value),
     ];
@@ -636,24 +718,15 @@ where
         &sql_params[..],
         |row| -> Result<_, SqliteClientError> {
             let result_note = to_received_note(params, protocol, row)?;
-            let max_priority_raw = row.get::<_, Option<i64>>("max_priority")?;
-            let witness_stabilized = row.get::<_, bool>("witness_stabilized")?;
+            let spendable_at_anchor = row
+                .get::<_, Option<bool>>("spendable_at_anchor")?
+                .unwrap_or(false);
             let tx_trust_status = row.get::<_, bool>("trust_status")?;
             let tx_shielding_inputs_trusted = row.get::<_, bool>("min_shielding_input_trust")?;
-            let shard_scan_priority = max_priority_raw
-                .map(|code| {
-                    parse_priority_code(code).ok_or_else(|| {
-                        SqliteClientError::CorruptedData(format!(
-                            "Priority code {code} not recognized."
-                        ))
-                    })
-                })
-                .transpose()?;
 
             Ok((
                 result_note,
-                witness_stabilized,
-                shard_scan_priority,
+                spendable_at_anchor,
                 tx_trust_status,
                 tx_shielding_inputs_trusted,
             ))
@@ -662,36 +735,20 @@ where
 
     row_results
         .map(|t| match t? {
-            (
-                Some(note),
-                witness_stabilized,
-                max_shard_priority,
-                tx_trusted,
-                tx_shielding_inputs_trusted,
-            ) => {
-                let shard_witness_available = witness_stabilized
-                    || max_shard_priority.is_some_and(|p| p <= ScanPriority::Scanned);
+            (Some(note), spendable_at_anchor, tx_trusted, tx_shielding_inputs_trusted) => {
+                let confirmations_met = confirmations_policy.confirmations_until_spendable(
+                    target_height,
+                    PoolType::Shielded(protocol),
+                    Some(note.spending_key_scope()),
+                    note.mined_height(),
+                    tx_trusted,
+                    note.max_shielding_input_height(),
+                    tx_shielding_inputs_trusted,
+                ) == 0;
 
-                let mined_at_anchor = note
-                    .mined_height()
-                    .zip(note_request.anchor_height())
-                    .is_some_and(|(h, ah)| h <= ah);
+                let is_spendable = spendable_at_anchor && confirmations_met;
 
-                let has_confirmations = witness_stabilized
-                    || confirmations_policy.confirmations_until_spendable(
-                        target_height,
-                        PoolType::Shielded(protocol),
-                        Some(note.spending_key_scope()),
-                        note.mined_height(),
-                        tx_trusted,
-                        note.max_shielding_input_height(),
-                        tx_shielding_inputs_trusted,
-                    ) == 0;
-
-                match (
-                    note_request,
-                    shard_witness_available && mined_at_anchor && has_confirmations,
-                ) {
+                match (note_request, is_spendable) {
                     (NoteRequest::UnspentOrError { .. }, false) => {
                         Err(SqliteClientError::IneligibleNotes)
                     }
@@ -705,12 +762,27 @@ where
         .collect()
 }
 
+/// The shape of a value-targeted note selection: accumulate the oldest notes toward the target,
+/// or draw only the single oldest note that covers it alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueSelection {
+    /// Accumulate the oldest eligible notes until the target value is covered.
+    Accumulate,
+    /// Select only the oldest eligible notes whose individual values cover the target alone,
+    /// oldest first.
+    SingleCovering,
+}
+
 /// Selects the set of spendable notes whose sum will be equal or greater that the
 /// specified ``target_value`` in Zatoshis from the specified shielded protocols excluding
 /// the ones present in the ``exclude`` slice.
 ///
+/// Under [`ValueSelection::SingleCovering`], instead returns the notes whose individual value
+/// covers ``target_value`` alone, oldest first; callers take the head.
+///
 /// - Implementation details
-///   - Notes with individual value *below* the ``MARGINAL_FEE`` will be ignored
+///   - Notes with individual value at or below the ZIP 317 marginal fee in effect at the target
+///     height ([`zip317::marginal_fee`]) will be ignored
 ///   - Note spendability is determined using the `anchor_height`
 #[allow(clippy::too_many_arguments)]
 fn select_spendable_notes_matching_value<P: consensus::Parameters, F, Note>(
@@ -718,6 +790,7 @@ fn select_spendable_notes_matching_value<P: consensus::Parameters, F, Note>(
     params: &P,
     account: AccountUuid,
     target_value: Zatoshis,
+    selection: ValueSelection,
     target_height: TargetHeight,
     anchor_height: BlockHeight,
     confirmations_policy: ConfirmationsPolicy,
@@ -737,12 +810,9 @@ where
         table_prefix,
         output_index_col,
         note_reconstruction_cols,
+        shard_height,
         ..
     } = table_constants::<SqliteClientError>(protocol)?;
-
-    // When an anchor exists within an unscanned range, nodes without stabilized witness data will
-    // not be reliably constructable. The selection query will use this to filter out such notes.
-    let tip_unscanned = unscanned_tip_exists(conn, anchor_height, table_prefix)?;
 
     // The goal of this SQL statement is to select the oldest notes until the required
     // value has been reached.
@@ -759,44 +829,84 @@ where
     //    well as a single note for which the sum was greater than or equal to the
     //    required value, bringing the sum of all selected notes across the threshold.
     //
+    // AGE is the note's commitment tree position: positions are assigned in strict chain
+    // order, so ordering by position is ordering by the age of the note on chain. The row
+    // id is NOT a usable proxy for age — ids are assigned in SCAN order, and priority
+    // scanning visits recent blocks before back-filling history, so a restored wallet's
+    // newest notes carry its lowest ids.
+    //
     // A `LockFilter::Policy` that prefers one lock tier (`PreferUnlocked`/`PreferLocked`)
-    // accumulates the running sum in tier order (via the window `ORDER BY`) so that the
-    // preferred tier is drawn upon first; the age order (`rn.id`) is retained as a secondary
+    // accumulates the running sum in tier order (via the leading window `ORDER BY` key) so
+    // that the preferred tier is drawn upon first; age order is retained as the secondary
     // key so that within each tier the oldest notes are still selected first. Because the
-    // tiered window order need not match the CTE's physical output order, the threshold-
-    // crossing note is chosen as the note with the smallest running sum at or above the
-    // target (`ORDER BY so_far`). For `Exclude`/`Unfiltered` the window and crossing-note
-    // selection are unchanged.
-    let tier_key = locked_tier_order_key(lock_filter, "rn");
-    let window_frame = match &tier_key {
-        Some(tier_key) => format!("ORDER BY {tier_key}, rn.id ROWS UNBOUNDED PRECEDING"),
-        None => "ROWS UNBOUNDED PRECEDING".to_string(),
+    // window order need not match the CTE's physical output order, the threshold-crossing
+    // note is chosen as the note with the smallest running sum at or above the target
+    // (`ORDER BY so_far`).
+    let tier = locked_tier_expr(lock_filter, "rn");
+    let window_frame = match &tier {
+        Some((expr, direction)) => format!(
+            "ORDER BY {expr} {direction}, rn.commitment_tree_position ROWS UNBOUNDED PRECEDING"
+        ),
+        None => "ORDER BY rn.commitment_tree_position ROWS UNBOUNDED PRECEDING".to_string(),
     };
-    let crossing_note_subquery = if tier_key.is_some() {
-        "SELECT * from eligible WHERE so_far >= :target_value ORDER BY so_far LIMIT 1"
-    } else {
-        "SELECT * from eligible WHERE so_far >= :target_value LIMIT 1"
+    // The single-covering tail selects FROM the CTE, where `rn` is out of scope, so the tier
+    // expression is materialized as a CTE column with the direction applied at the ordering
+    // site; a constant stands in when the lock filter admits only one tier and no preference
+    // applies.
+    let (tier_column, tier_direction) = tier
+        .as_ref()
+        .map(|(expr, direction)| (expr.as_str(), *direction))
+        .unwrap_or(("0", "ASC"));
+    let crossing_note_subquery =
+        "SELECT * from eligible WHERE so_far >= :target_value ORDER BY so_far LIMIT 1";
+    let result_columns = format!(
+        "id, txid, {output_index_col},
+                diversifier, value, {note_reconstruction_cols}, commitment_tree_position,
+                ufvk, recipient_key_scope,
+                mined_height, trust_status,
+                max_shielding_input_height, min_shielding_input_trust"
+    );
+    // The `eligible` CTE is shared; only the selection over it differs by shape. Accumulation
+    // takes every note below the running-sum threshold plus the threshold-crossing note;
+    // single-covering takes the individually sufficient notes ordered by lock tier first and
+    // age second — the same key order the accumulation window uses, so a `PreferUnlocked` or
+    // `PreferLocked` caller draws its preferred tier before an older note of the other tier —
+    // and relies on the caller to take the head (the Rust-side confirmations filter below may
+    // drop leading rows, so the limit cannot be applied in SQL).
+    let selection_tail = match selection {
+        ValueSelection::Accumulate => format!(
+            "SELECT {result_columns}
+         FROM eligible WHERE so_far < :target_value
+         UNION
+         SELECT {result_columns}
+         FROM ({crossing_note_subquery})"
+        ),
+        ValueSelection::SingleCovering => format!(
+            "SELECT {result_columns}
+         FROM eligible WHERE value >= :target_value
+         ORDER BY lock_tier {tier_direction}, commitment_tree_position"
+        ),
     };
     let eligible_condition = output_eligible_condition(lock_filter, "rn");
+    let spendable_at_anchor = note_spendable_at_anchor_condition();
     let mut stmt_select_notes = conn.prepare_cached(&format!(
         "WITH eligible AS (
              SELECT
                  rn.id AS id, t.txid, rn.{output_index_col},
                  rn.diversifier, rn.value,
                  {note_reconstruction_cols}, rn.commitment_tree_position,
+                 {tier_column} AS lock_tier,
                  SUM(value) OVER ({window_frame}) AS so_far,
                  accounts.ufvk as ufvk, rn.recipient_key_scope,
                  t.block AS mined_height,
-                 rn.witness_stabilized,
                  IFNULL(t.trust_status, 0) AS trust_status,
                  MAX(tt.mined_height) AS max_shielding_input_height,
                  MIN(IFNULL(tt.trust_status, 0)) AS min_shielding_input_trust
              FROM {table_prefix}_received_notes rn
              INNER JOIN accounts ON accounts.id = rn.account_id
              INNER JOIN transactions t ON t.id_tx = rn.transaction_id
-             LEFT OUTER JOIN v_{table_prefix}_shards_scan_state scan_state
-                ON rn.commitment_tree_position >= scan_state.start_position
-                AND rn.commitment_tree_position < scan_state.end_position_exclusive
+             LEFT OUTER JOIN {table_prefix}_tree_shards shard
+                ON shard.shard_index = rn.commitment_tree_position >> {shard_height}
              LEFT OUTER JOIN transparent_received_output_spends ros
                 ON ros.transaction_id = t.id_tx
              LEFT OUTER JOIN transparent_received_outputs tro
@@ -809,37 +919,14 @@ where
              AND accounts.ufvk IS NOT NULL
              AND recipient_key_scope IS NOT NULL
              AND nf IS NOT NULL
-             -- The note must be mined at or below the anchor for the anchor's tree
-             -- frontier to witness it
-             AND t.block <= :anchor_height
-             -- A stabilized note's witness is durable across rewinds, so it bypasses
-             -- the scan-state gating
-             AND (
-                 rn.witness_stabilized = 1
-                 OR (
-                     :tip_unscanned = 0 -- the tip shard has no unscanned ranges
-                     AND scan_state.max_priority <= :scanned_priority -- the note shard is fully scanned or ignored
-                 )
-             )
+             AND {spendable_at_anchor}
              AND rn.id NOT IN rarray(:exclude)
              AND rn.id NOT IN ({}) -- the note is not spent
              AND ({eligible_condition}) -- the note is eligible under the lock filter
              GROUP BY rn.id
          )
-         SELECT id, txid, {output_index_col},
-                diversifier, value, {note_reconstruction_cols}, commitment_tree_position,
-                ufvk, recipient_key_scope,
-                mined_height, witness_stabilized, trust_status,
-                max_shielding_input_height, min_shielding_input_trust
-         FROM eligible WHERE so_far < :target_value
-         UNION
-         SELECT id, txid, {output_index_col},
-                diversifier, value, {note_reconstruction_cols}, commitment_tree_position,
-                ufvk, recipient_key_scope,
-                mined_height, witness_stabilized, trust_status,
-                max_shielding_input_height, min_shielding_input_trust
-         FROM ({crossing_note_subquery})",
-        spent_notes_clause(table_prefix),
+         {selection_tail}",
+        spent_notes_clause(params, table_prefix),
     ))?;
 
     let excluded: Vec<Value> = exclude
@@ -854,13 +941,20 @@ where
         .collect();
     let excluded_ptr = Rc::new(excluded);
 
+    let anchor_conditions = AnchorConditions::read(
+        conn,
+        target_height,
+        confirmations_policy,
+        Some(anchor_height),
+        protocol,
+    )?;
     let account_uuid = account.0;
     let anchor_height_arg = u32::from(anchor_height);
     let target_height_arg = u32::from(target_height);
     let target_value_arg = u64::from(target_value);
-    let scanned_priority = priority_code(&ScanPriority::Scanned);
-    let tip_unscanned_arg = i64::from(tip_unscanned);
-    let min_value = u64::from(zip317::MARGINAL_FEE);
+    let prunable_window_scanned_arg = i64::from(anchor_conditions.prunable_window_scanned);
+    let anchor_available_arg = i64::from(anchor_conditions.anchor_available);
+    let min_value = u64::from(zip317::marginal_fee(params, target_height.into()));
     let overridable_owners = overridable_owners_rarray(lock_filter);
     let mut sql_params: Vec<(&str, &dyn ToSql)> = vec![
         (":account_uuid", &account_uuid),
@@ -868,8 +962,8 @@ where
         (":target_height", &target_height_arg),
         (":target_value", &target_value_arg),
         (":exclude", &excluded_ptr),
-        (":scanned_priority", &scanned_priority),
-        (":tip_unscanned", &tip_unscanned_arg),
+        (":prunable_window_scanned", &prunable_window_scanned_arg),
+        (":anchor_available", &anchor_available_arg),
         (":min_value", &min_value),
     ];
     push_lock_params(&mut sql_params, lock_filter, &overridable_owners);
@@ -880,7 +974,6 @@ where
             .get::<_, Option<u32>>("max_shielding_input_height")?
             .map(BlockHeight::from);
         let tx_shielding_inputs_trusted = row.get::<_, bool>("min_shielding_input_trust")?;
-        let witness_stabilized = row.get::<_, bool>("witness_stabilized")?;
         let note = to_spendable_note(params, protocol, row)?;
 
         Ok(note.map(|n| {
@@ -889,7 +982,6 @@ where
                 tx_trust_status,
                 max_shielding_input_height,
                 tx_shielding_inputs_trusted,
-                witness_stabilized,
             )
         }))
     })?;
@@ -904,23 +996,20 @@ where
                         tx_trusted,
                         max_shielding_input_height,
                         tx_shielding_inputs_trusted,
-                        witness_stabilized,
                     )| {
-                        // A stabilized note was confirmed well beyond any reasonable
-                        // confirmations policy at stabilization time, so the confirmations
-                        // check is trivially satisfied.
-                        let has_confirmations = witness_stabilized
-                            || confirmations_policy.confirmations_until_spendable(
-                                target_height,
-                                PoolType::Shielded(protocol),
-                                Some(note.spending_key_scope()),
-                                note.mined_height(),
-                                tx_trusted,
-                                max_shielding_input_height,
-                                tx_shielding_inputs_trusted,
-                            ) == 0;
+                        let confirmations_met = confirmations_policy.confirmations_until_spendable(
+                            target_height,
+                            PoolType::Shielded(protocol),
+                            Some(note.spending_key_scope()),
+                            note.mined_height(),
+                            tx_trusted,
+                            max_shielding_input_height,
+                            tx_shielding_inputs_trusted,
+                        ) == 0;
 
-                        has_confirmations.then_some(note)
+                        // The query selects only notes that are spendable at the anchor apart
+                        // from their confirmations.
+                        confirmations_met.then_some(note)
                     },
                 )
                 .transpose()
@@ -960,8 +1049,14 @@ impl UnspentNoteMeta {
     }
 }
 
-pub(crate) fn select_unspent_note_meta(
+/// Returns the metadata of the wallet's unspent notes of `protocol` that are believed to be
+/// spendable against an anchor at `anchor_height`: notes with a known nullifier and commitment
+/// tree position, whose shard has no unscanned range at or below `anchor_height` and above
+/// `wallet_birthday`, and whose value exceeds the ZIP 317 marginal fee in effect at the height
+/// after `anchor_height` ([`zip317::marginal_fee`]).
+pub(crate) fn select_unspent_note_meta<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
+    params: &P,
     protocol: ShieldedPool,
     wallet_birthday: BlockHeight,
     anchor_height: BlockHeight,
@@ -972,6 +1067,9 @@ pub(crate) fn select_unspent_note_meta(
         ..
     } = table_constants::<SqliteClientError>(protocol)?;
 
+    // TODO(#1316): allow selection of dust inputs
+    let min_value = u64::from(zip317::marginal_fee(params, anchor_height + 1));
+
     // This query is effectively the same as the internal `eligible` subquery
     // used in `select_spendable_notes`.
     //
@@ -981,7 +1079,7 @@ pub(crate) fn select_unspent_note_meta(
                 commitment_tree_position, value
          FROM {table_prefix}_received_notes rn
          INNER JOIN transactions ON transactions.id_tx = rn.transaction_id
-         WHERE value > 5000 -- FIXME #1316, allow selection of dust inputs
+         WHERE value > :min_value -- TODO(#1316): allow selection of dust inputs
          AND recipient_key_scope IS NOT NULL
          AND nf IS NOT NULL
          AND commitment_tree_position IS NOT NULL
@@ -996,7 +1094,7 @@ pub(crate) fn select_unspent_note_meta(
             -- exclude unscanned ranges that end below the wallet birthday
             AND unscanned.block_range_end > :wallet_birthday
          )",
-         spent_notes_clause(table_prefix)
+         spent_notes_clause(params, table_prefix)
     ))?;
 
     let res = stmt
@@ -1004,6 +1102,7 @@ pub(crate) fn select_unspent_note_meta(
             named_params![
                 ":wallet_birthday": u32::from(wallet_birthday),
                 ":anchor_height": u32::from(anchor_height),
+                ":min_value": min_value,
             ],
             |row| {
                 Ok(UnspentNoteMeta {
@@ -1022,8 +1121,10 @@ pub(crate) fn select_unspent_note_meta(
     Ok(res)
 }
 
-pub(crate) fn unspent_notes_meta(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn unspent_notes_meta<P: consensus::Parameters>(
     conn: &rusqlite::Connection,
+    params: &P,
     protocol: ShieldedPool,
     target_height: TargetHeight,
     account: AccountUuid,
@@ -1080,7 +1181,7 @@ pub(crate) fn unspent_notes_meta(
                  AND rn.id NOT IN rarray(:exclude)
                  AND rn.id NOT IN ({}) -- the note is unspent
                  AND ({eligible_condition}) -- the note is eligible under the lock filter",
-                spent_notes_clause(table_prefix),
+                spent_notes_clause(params, table_prefix),
             ),
             &sql_params[..],
             |row| {
@@ -1094,8 +1195,9 @@ pub(crate) fn unspent_notes_meta(
 
     // Evaluates the provided note filter conditions against the wallet database in order to
     // determine the minimum value of notes to be produced by note splitting.
-    fn min_note_value(
+    fn min_note_value<P: consensus::Parameters>(
         conn: &rusqlite::Connection,
+        params: &P,
         account: AccountUuid,
         filter: &NoteFilter,
         target_height: TargetHeight,
@@ -1156,7 +1258,7 @@ pub(crate) fn unspent_notes_meta(
                             JOIN transactions stx ON stx.id_tx = rns.transaction_id
                             WHERE ({})  -- the spending transaction is unexpired
                          )",
-                        tx_unexpired_condition("stx")
+                        tx_unexpired_condition(params, "stx")
                     ),
                     named_params![
                         ":account_uuid": account.0,
@@ -1177,8 +1279,8 @@ pub(crate) fn unspent_notes_meta(
             NoteFilter::Combine(a, b) => {
                 // All the existing note selectors set lower bounds on note value, so the "and"
                 // operation is just taking the maximum of the two lower bounds.
-                let a_min_value = min_note_value(conn, account, a.as_ref(), target_height)?;
-                let b_min_value = min_note_value(conn, account, b.as_ref(), target_height)?;
+                let a_min_value = min_note_value(conn, params, account, a.as_ref(), target_height)?;
+                let b_min_value = min_note_value(conn, params, account, b.as_ref(), target_height)?;
                 Ok(a_min_value
                     .zip(b_min_value)
                     .map(|(av, bv)| std::cmp::max(av, bv))
@@ -1189,9 +1291,10 @@ pub(crate) fn unspent_notes_meta(
                 condition,
                 fallback,
             } => {
-                let cond = min_note_value(conn, account, condition.as_ref(), target_height)?;
+                let cond =
+                    min_note_value(conn, params, account, condition.as_ref(), target_height)?;
                 if cond.is_none() {
-                    min_note_value(conn, account, fallback, target_height)
+                    min_note_value(conn, params, account, fallback, target_height)
                 } else {
                     Ok(cond)
                 }
@@ -1201,7 +1304,7 @@ pub(crate) fn unspent_notes_meta(
 
     // TODO: Simplify the query before executing it. Not worrying about this now because queries
     // will be developer-configured, not end-user defined.
-    if let Some(min_value) = min_note_value(conn, account, filter, target_height)? {
+    if let Some(min_value) = min_note_value(conn, params, account, filter, target_height)? {
         let (note_count, total_value) = run_selection(min_value)?;
 
         Ok(Some(PoolMeta::new(
@@ -1215,13 +1318,82 @@ pub(crate) fn unspent_notes_meta(
 
 #[cfg(test)]
 mod tests {
-    use zcash_client_backend::data_api::testing::{
-        AddressType, TestBuilder, pool::ShieldedPoolTester, sapling::SaplingPoolTester,
+    use rusqlite::{Connection, named_params};
+    use zcash_client_backend::data_api::{
+        scanning::ScanPriority,
+        testing::{AddressType, TestBuilder, pool::ShieldedPoolTester, sapling::SaplingPoolTester},
     };
-    use zcash_primitives::block::BlockHash;
-    use zcash_protocol::{ShieldedPool, value::Zatoshis};
+    use zcash_primitives::{block::BlockHash, transaction::fees::zip317};
+    use zcash_protocol::{
+        ShieldedPool,
+        consensus::{BlockHeight, BranchId, NetworkUpgrade, default_tx_expiry_delta},
+        local_consensus::LocalNetwork,
+        value::Zatoshis,
+    };
 
-    use crate::testing::{BlockCache, db::TestDbFactory};
+    use crate::{
+        testing::{BlockCache, db::TestDbFactory},
+        wallet::scanning::priority_code,
+    };
+
+    use super::default_tx_expiry_delta_sql;
+
+    /// The highest height at which the SQL expression is compared against the default delta.
+    /// It lies above every activation height that the test networks set.
+    const LAST_CHECKED_HEIGHT: u32 = 20;
+
+    /// NU7 activation, and so the regtest fee reduction height, on the network of the
+    /// fee-threshold test; above the funding block mined at Sapling activation.
+    const NU7_ACTIVATION_HEIGHT: u32 = 12;
+
+    /// A network on which each upgrade through NU6.3 activates one block after the upgrade
+    /// before it, and NU7 activates at `nu7`, which must not be below the NU6.3 height.
+    fn local_network(nu7: Option<BlockHeight>) -> LocalNetwork {
+        let through_nu6_3 = LocalNetwork::new(&[
+            (NetworkUpgrade::Overwinter, BlockHeight::from_u32(1)),
+            (NetworkUpgrade::Sapling, BlockHeight::from_u32(2)),
+            (NetworkUpgrade::Blossom, BlockHeight::from_u32(3)),
+            (NetworkUpgrade::Heartwood, BlockHeight::from_u32(4)),
+            (NetworkUpgrade::Canopy, BlockHeight::from_u32(5)),
+            (NetworkUpgrade::Nu5, BlockHeight::from_u32(6)),
+            (NetworkUpgrade::Nu6, BlockHeight::from_u32(7)),
+            (NetworkUpgrade::Nu6_1, BlockHeight::from_u32(8)),
+            (NetworkUpgrade::Nu6_2, BlockHeight::from_u32(9)),
+            (NetworkUpgrade::Nu6_3, BlockHeight::from_u32(10)),
+        ])
+        .expect("the activation heights are in activation order");
+        nu7.map_or(through_nu6_3, |nu7| {
+            through_nu6_3
+                .activating_through(NetworkUpgrade::Nu7, nu7)
+                .expect("NU7 activates no earlier than NU6.3")
+        })
+    }
+
+    #[test]
+    fn default_tx_expiry_delta_sql_matches_default_tx_expiry_delta() {
+        let conn = Connection::open_in_memory().unwrap();
+        for params in [
+            local_network(Some(BlockHeight::from_u32(11))),
+            local_network(None),
+        ] {
+            let expr = default_tx_expiry_delta_sql(&params, ":height");
+            for height in 0..=LAST_CHECKED_HEIGHT {
+                let sql_delta: u32 = conn
+                    .query_row(
+                        &format!("SELECT {expr}"),
+                        rusqlite::named_params![":height": height],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let height = BlockHeight::from_u32(height);
+                assert_eq!(
+                    sql_delta,
+                    default_tx_expiry_delta(BranchId::for_height(&params, height)),
+                    "default expiry delta at height {height:?}",
+                );
+            }
+        }
+    }
 
     #[test]
     fn select_unspent_note_meta() {
@@ -1242,6 +1414,7 @@ mod tests {
 
         let unspent_note_meta = super::select_unspent_note_meta(
             st.wallet().conn(),
+            st.network(),
             ShieldedPool::Sapling,
             birthday_height,
             h,
@@ -1250,503 +1423,191 @@ mod tests {
 
         assert_eq!(unspent_note_meta.len(), 1);
     }
-}
 
-/// Tests for the lock-state SQL predicates.
-///
-/// These pin the semantics of the lock columns against executable models, evaluating the actual
-/// SQL fragments in SQLite (including their NULL behavior, `rarray` owner matching, and window
-/// ordering) rather than a Rust re-implementation of them:
-///
-/// - An output is LOCKED for balance purposes while `lock_expiry_height >= target_height`.
-/// - Selection eligibility (`output_eligible_condition`) is owner-scoped:
-///   - `Unfiltered` admits every output;
-///   - `Policy(Exclude)` admits only outputs with no active lock as of the target height (the
-///     exact complement of the locked-balance predicate), so once the target height passes the
-///     lock expiry height an output is eligible again with no unlock call, even though the stale
-///     column value remains until replaced or cleared;
-///   - `Policy(PreferUnlocked | PreferLocked)` additionally admits outputs whose `lock_owner` is
-///     one of the policy's overridable owners, and never an output locked by any other owner.
-/// - Greedy value-target selection is TIERED under a preference policy
-///   (`locked_tier_order_key`): `PreferUnlocked` draws unlocked outputs before owned-locked
-///   ones and `PreferLocked` the reverse, each retaining age order within a tier; `Exclude` and
-///   `Unfiltered` impose no tier preference.
-/// - A lock may be (re)acquired when no lock exists, when the existing lock has expired as of
-///   the chain tip (`lock_expiry_height <= chain_tip`), or when the existing lock is held by
-///   the requesting owner (idempotent same-owner re-lock); with an unknown chain tip a
-///   foreign lock can never be judged expired.
-/// - No lock stealing: whenever a lock held by a DIFFERENT owner is replaceable, the output
-///   is already selectable at the next target height, so replacing an expired lock never
-///   removes protection from a still-protected output.
-#[cfg(test)]
-mod lock_predicate_tests {
-    use proptest::prelude::*;
-    use rusqlite::{Connection, ToSql, named_params};
-    use zcash_client_backend::{
-        data_api::wallet::input_selection::{LockFilter, LockedInputPolicy, NonEmptyBTreeSet},
-        wallet::LockOwner,
-    };
-
-    use super::{
-        locked_tier_order_key, output_eligible_condition, output_lockable_condition,
-        overridable_owners_rarray, push_lock_params,
-    };
-
-    /// A distinguished lock owner whose locks the preference policies in these tests admit.
-    const OWNER_A: LockOwner = LockOwner::new([0xA1; 32]);
-    /// A distinguished lock owner NOT admitted by the policies, standing in for "some other
-    /// flow's" lock; an output it holds must never be eligible under a `Policy`.
-    const OWNER_B: LockOwner = LockOwner::new([0xB2; 32]);
-
-    fn lock_state_db(lock_expiry_height: Option<u32>, lock_owner: Option<[u8; 32]>) -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("CREATE TABLE t (lock_expiry_height INTEGER, lock_owner BLOB)")
-            .unwrap();
-        conn.execute(
-            "INSERT INTO t (lock_expiry_height, lock_owner) VALUES (:h, :owner)",
-            named_params![":h": lock_expiry_height, ":owner": lock_owner],
-        )
-        .unwrap();
-        conn
-    }
-
-    /// A candidate output for the selection-eligibility and tiering tests: its stable `id`
-    /// (also its age order, oldest first), value, and lock state (`lock_expiry_height` set with
-    /// a `lock_owner` when locked).
-    struct Candidate {
-        id: i64,
-        value: i64,
-        lock_expiry_height: Option<u32>,
-        lock_owner: Option<LockOwner>,
-    }
-
-    fn unlocked(id: i64, value: i64) -> Candidate {
-        Candidate {
-            id,
-            value,
-            lock_expiry_height: None,
-            lock_owner: None,
-        }
-    }
-
-    fn locked(id: i64, value: i64, expiry: u32, owner: LockOwner) -> Candidate {
-        Candidate {
-            id,
-            value,
-            lock_expiry_height: Some(expiry),
-            lock_owner: Some(owner),
-        }
-    }
-
-    /// Builds an in-memory table of candidate outputs, with the `rarray` module loaded so that
-    /// the `:overridable_owners` binding used by [`output_eligible_condition`] can be evaluated.
-    fn candidates_db(candidates: &[Candidate]) -> Connection {
-        let conn = Connection::open_in_memory().unwrap();
-        rusqlite::vtab::array::load_module(&conn).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE t (
-                 id INTEGER PRIMARY KEY,
-                 value INTEGER NOT NULL,
-                 lock_expiry_height INTEGER,
-                 lock_owner BLOB
-             )",
-        )
-        .unwrap();
-        for c in candidates {
-            conn.execute(
-                "INSERT INTO t (id, value, lock_expiry_height, lock_owner)
-                 VALUES (:id, :value, :h, :owner)",
-                named_params![
-                    ":id": c.id,
-                    ":value": c.value,
-                    ":h": c.lock_expiry_height,
-                    ":owner": c.lock_owner.map(|o| o.as_bytes().to_vec()),
-                ],
-            )
-            .unwrap();
-        }
-        conn
-    }
-
-    /// A preference policy admitting only [`OWNER_A`]'s locks.
-    fn owner_a_policy(prefer_locked: bool) -> LockedInputPolicy {
-        let owners = NonEmptyBTreeSet::singleton(OWNER_A);
-        if prefer_locked {
-            LockedInputPolicy::PreferLocked(owners)
-        } else {
-            LockedInputPolicy::PreferUnlocked(owners)
-        }
-    }
-
-    /// The set of candidate ids the eligibility fragment admits under `lock_filter`, in id
-    /// order. `:target_height` and `:overridable_owners` are bound only under a `Policy`, since
-    /// the `Unfiltered` fragment (`1`) references neither and rusqlite rejects unused
-    /// parameters.
-    fn eligible_ids(
-        candidates: &[Candidate],
-        target_height: u32,
-        lock_filter: LockFilter<'_>,
-    ) -> Vec<i64> {
-        let conn = candidates_db(candidates);
-        let sql = format!(
-            "SELECT id FROM t WHERE ({}) ORDER BY id",
-            output_eligible_condition(lock_filter, "t"),
-        );
-        let overridable_owners = overridable_owners_rarray(lock_filter);
-        let mut params: Vec<(&str, &dyn ToSql)> = Vec::new();
-        // Unlike the production queries, this isolated table references `:target_height` only
-        // through the eligibility fragment, so it too is bound only under a policy.
-        if matches!(lock_filter, LockFilter::Policy(_)) {
-            params.push((":target_height", &target_height));
-        }
-        push_lock_params(&mut params, lock_filter, &overridable_owners);
-        let mut stmt = conn.prepare(&sql).unwrap();
-        stmt.query_map(&params[..], |row| row.get::<_, i64>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    }
-
-    /// The ids selected by a greedy value-target selection composed exactly as
-    /// `select_spendable_notes_matching_value` composes it (eligibility fragment + tiered
-    /// window `so_far` + threshold-crossing note), returned in selection (running-sum) order.
-    fn selection_order(
-        candidates: &[Candidate],
-        target_height: u32,
-        target_value: i64,
-        lock_filter: LockFilter<'_>,
-    ) -> Vec<i64> {
-        let conn = candidates_db(candidates);
-        let eligible_condition = output_eligible_condition(lock_filter, "t");
-        let tier_key = locked_tier_order_key(lock_filter, "t");
-        let window_frame = match &tier_key {
-            Some(k) => format!("ORDER BY {k}, t.id ROWS UNBOUNDED PRECEDING"),
-            None => "ROWS UNBOUNDED PRECEDING".to_string(),
-        };
-        // The crossing note is wrapped in its own subquery (as in the production query) so that
-        // its `LIMIT 1` binds to the crossing selection alone, not to the whole `UNION`.
-        let crossing = if tier_key.is_some() {
-            "SELECT * FROM eligible WHERE so_far >= :target_value ORDER BY so_far LIMIT 1"
-        } else {
-            "SELECT * FROM eligible WHERE so_far >= :target_value LIMIT 1"
-        };
-        let sql = format!(
-            "WITH eligible AS (
-                 SELECT t.id AS id, SUM(t.value) OVER ({window_frame}) AS so_far
-                 FROM t WHERE ({eligible_condition})
-             )
-             SELECT id FROM (
-                 SELECT id, so_far FROM eligible WHERE so_far < :target_value
-                 UNION
-                 SELECT id, so_far FROM ({crossing})
-             ) ORDER BY so_far",
-        );
-        // `:target_value` is always referenced; the isolated table references `:target_height`
-        // only through the eligibility fragment and tier window, so it is bound only under a
-        // policy.
-        let overridable_owners = overridable_owners_rarray(lock_filter);
-        let mut params: Vec<(&str, &dyn ToSql)> = vec![(":target_value", &target_value)];
-        if matches!(lock_filter, LockFilter::Policy(_)) {
-            params.push((":target_height", &target_height));
-        }
-        push_lock_params(&mut params, lock_filter, &overridable_owners);
-        let mut stmt = conn.prepare(&sql).unwrap();
-        stmt.query_map(&params[..], |row| row.get::<_, i64>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    }
-
-    /// Evaluates `output_lockable_condition` in SQLite. A NULL result is falsy, as it would
-    /// be in the `UPDATE ... WHERE` clause of `lock_outputs`.
-    fn sql_lockable(
-        lock_expiry_height: Option<u32>,
-        lock_owner: Option<[u8; 32]>,
-        chain_tip: Option<u32>,
-        requesting_owner: [u8; 32],
-    ) -> bool {
-        let conn = lock_state_db(lock_expiry_height, lock_owner);
-        conn.query_row(
-            &format!("SELECT ({}) FROM t", output_lockable_condition()),
-            named_params![":chain_tip": chain_tip, ":owner": requesting_owner],
-            |row| row.get::<_, Option<bool>>(0),
-        )
-        .unwrap()
-        .unwrap_or(false)
-    }
-
-    /// The balance-side model: an output is counted as locked value while its lock expiry
-    /// height has not been passed as of the target height.
-    fn model_locked(lock_expiry_height: Option<u32>, target_height: u32) -> bool {
-        lock_expiry_height.is_some_and(|h| h >= target_height)
-    }
-
-    /// Whether a note with the given lock expiry height is eligible for selection under
-    /// `Policy(Exclude)` (i.e. unlocked for selection) at `target_height`. The owner is
-    /// irrelevant under `Exclude`, which admits no owner's lock, so a locked candidate records
-    /// [`OWNER_A`].
-    fn exclude_eligible(lock_expiry_height: Option<u32>, target_height: u32) -> bool {
-        let candidate = match lock_expiry_height {
-            None => unlocked(1, 100),
-            Some(h) => locked(1, 100, h, OWNER_A),
-        };
-        !eligible_ids(
-            &[candidate],
-            target_height,
-            LockFilter::Policy(&LockedInputPolicy::Exclude),
-        )
-        .is_empty()
-    }
-
-    /// A height strategy biased toward the boundary around the given height, where the
-    /// interesting semantics (expiry exactly at the target, one below, one above) live.
-    fn arb_height_near(height: u32) -> impl Strategy<Value = u32> {
-        prop_oneof![
-            3 => height.saturating_sub(3)..=height.saturating_add(3),
-            1 => any::<u32>(),
-        ]
-    }
-
-    fn arb_lock_expiry(target_height: u32) -> impl Strategy<Value = Option<u32>> {
-        prop_oneof![
-            1 => Just(None),
-            4 => arb_height_near(target_height).prop_map(Some),
-        ]
-    }
-
-    /// Owners drawn from a two-element pool, so that the requesting owner frequently matches
-    /// (and frequently differs from) the owner recorded on the row.
-    fn arb_owner() -> impl Strategy<Value = [u8; 32]> {
-        prop_oneof![Just([0xAA; 32]), Just([0xBB; 32])]
-    }
-
-    /// Two unlocked notes, two locked by [`OWNER_A`] (the admitted owner), and one locked by
-    /// [`OWNER_B`] (a foreign owner). All ids are assigned in age order (oldest first), all
-    /// values are equal, and all locks expire at 105, safely above [`TARGET_HEIGHT`], so every
-    /// locked note is "locked for selection".
-    const TARGET_HEIGHT: u32 = 100;
-
-    fn mixed_candidates() -> Vec<Candidate> {
-        vec![
-            unlocked(1, 100),
-            locked(2, 100, 105, OWNER_A),
-            unlocked(3, 100),
-            locked(4, 100, 105, OWNER_B),
-            locked(5, 100, 105, OWNER_A),
-        ]
-    }
-
-    /// `Exclude` admits only unlocked notes, regardless of owner.
+    /// `select_unspent_note_meta` (and so `WalletDb::check_witnesses`, which passes the chain
+    /// tip as the anchor) classifies a note as uneconomic by the ZIP 317 marginal fee in effect
+    /// at the height after the anchor: a note worth the marginal fee before the fee reduction
+    /// height (NU7 activation on a regtest network) is left out while that height is below the
+    /// reduction, and included from it.
     #[test]
-    fn exclude_selects_only_unlocked() {
-        assert_eq!(
-            eligible_ids(
-                &mixed_candidates(),
-                TARGET_HEIGHT,
-                LockFilter::Policy(&LockedInputPolicy::Exclude),
-            ),
-            vec![1, 3]
+    fn select_unspent_note_meta_threshold_follows_marginal_fee_after_anchor() {
+        let reduction_height = BlockHeight::from_u32(NU7_ACTIVATION_HEIGHT);
+        let network = local_network(Some(reduction_height));
+        let mut st = TestBuilder::new()
+            .with_network(network)
+            .with_block_cache(BlockCache::new())
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let birthday_height = st.test_account().unwrap().birthday().height();
+        let dfvk = SaplingPoolTester::test_account_fvk(&st);
+        macro_rules! unspent_values {
+            ($anchor_height:expr) => {
+                super::select_unspent_note_meta(
+                    st.wallet().conn(),
+                    st.network(),
+                    ShieldedPool::Sapling,
+                    birthday_height,
+                    $anchor_height,
+                )
+                .unwrap()
+                .iter()
+                .map(|meta| meta.value())
+                .collect::<Vec<_>>()
+            };
+        }
+
+        let value = zip317::marginal_fee(st.network(), reduction_height - 1);
+        assert!(value > zip317::marginal_fee(st.network(), reduction_height));
+        let (received_height, _, _) =
+            st.generate_next_block(&dfvk, AddressType::DefaultExternal, value);
+        st.scan_cached_blocks(received_height, 1);
+
+        // Anchored at a tip two blocks below the reduction, a transaction is mined below it: the
+        // note is uneconomic. One block later it is mined at the reduction: the note is economic.
+        let blocks_to_add = u32::from(reduction_height) - 2 - u32::from(received_height);
+        let tip = st.generate_and_scan_empty_blocks(
+            usize::try_from(blocks_to_add).expect("block count fits in a usize"),
         );
+        assert_eq!(tip, reduction_height - 2);
+        assert!(unspent_values!(tip).is_empty());
+        let tip = st.generate_and_scan_empty_blocks(1);
+        assert_eq!(unspent_values!(tip), vec![value]);
     }
 
-    /// `Unfiltered` admits every note, locked or not, by any owner.
+    /// The spendability condition holds only when each of its checks holds.
     #[test]
-    fn unfiltered_selects_everything() {
-        assert_eq!(
-            eligible_ids(&mixed_candidates(), TARGET_HEIGHT, LockFilter::Unfiltered),
-            vec![1, 2, 3, 4, 5]
-        );
-    }
+    fn note_spendable_at_anchor_condition_requires_every_check() {
+        let st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let conn = st.wallet().conn();
+        // With an empty scan queue, every block reads as scanned, so check 5 holds.
+        conn.execute("DELETE FROM scan_queue", []).unwrap();
 
-    /// Both preference policies admit unlocked notes and the admitted owner's locked notes, but
-    /// never a note locked by a foreign owner (id 4).
-    #[test]
-    fn prefer_policies_admit_unlocked_and_owned_locks_not_foreign() {
-        for prefer_locked in [false, true] {
-            let policy = owner_a_policy(prefer_locked);
-            assert_eq!(
-                eligible_ids(
-                    &mixed_candidates(),
-                    TARGET_HEIGHT,
-                    LockFilter::Policy(&policy),
+        struct Inputs {
+            settled: Option<u32>,
+            block: u32,
+            anchor: Option<u32>,
+            window_scanned: bool,
+            anchor_available: bool,
+        }
+        let holds = |inputs: Inputs| -> bool {
+            conn.query_row(
+                &format!(
+                    "SELECT {} FROM (SELECT :settled AS witness_settled_height) rn,
+                     (SELECT :block AS block) t
+                     LEFT OUTER JOIN (SELECT NULL AS subtree_end_height) shard",
+                    super::note_spendable_at_anchor_condition()
                 ),
-                vec![1, 2, 3, 5],
-                "prefer_locked = {prefer_locked}"
-            );
-        }
-    }
-
-    /// `PreferUnlocked` draws the unlocked notes first (in age order), reaching into the
-    /// admitted owner's locked notes only to cross the target; the foreign lock never appears.
-    #[test]
-    fn prefer_unlocked_draws_unlocked_before_owned_locks() {
-        let policy = owner_a_policy(false);
-        assert_eq!(
-            selection_order(
-                &mixed_candidates(),
-                TARGET_HEIGHT,
-                250,
-                LockFilter::Policy(&policy),
-            ),
-            vec![1, 3, 2]
-        );
-    }
-
-    /// `PreferLocked` is the mirror image: the admitted owner's locked notes are drawn first,
-    /// reaching into the unlocked notes only to cross the target; the foreign lock never appears.
-    #[test]
-    fn prefer_locked_draws_owned_locks_before_unlocked() {
-        let policy = owner_a_policy(true);
-        assert_eq!(
-            selection_order(
-                &mixed_candidates(),
-                TARGET_HEIGHT,
-                250,
-                LockFilter::Policy(&policy),
-            ),
-            vec![2, 5, 1]
-        );
-    }
-
-    /// A preference is only a preference: when the preferred tier alone covers the target, the
-    /// other tier is not drawn upon at all.
-    #[test]
-    fn preference_stays_within_preferred_tier_when_sufficient() {
-        assert_eq!(
-            selection_order(
-                &mixed_candidates(),
-                TARGET_HEIGHT,
-                150,
-                LockFilter::Policy(&owner_a_policy(false)),
-            ),
-            vec![1, 3],
-            "PreferUnlocked draws only unlocked notes"
-        );
-        assert_eq!(
-            selection_order(
-                &mixed_candidates(),
-                TARGET_HEIGHT,
-                150,
-                LockFilter::Policy(&owner_a_policy(true)),
-            ),
-            vec![2, 5],
-            "PreferLocked draws only the admitted owner's locked notes"
-        );
-    }
-
-    /// `Unfiltered` imposes no tier preference: it draws purely in age order, so a locked note
-    /// can be selected ahead of a later unlocked one.
-    #[test]
-    fn unfiltered_draws_in_age_order() {
-        assert_eq!(
-            selection_order(
-                &mixed_candidates(),
-                TARGET_HEIGHT,
-                150,
-                LockFilter::Unfiltered
-            ),
-            vec![1, 2]
-        );
-    }
-
-    proptest! {
-        /// `LockFilter::Unfiltered` ignores lock state entirely: a candidate is eligible
-        /// whatever its lock expiry height or owner.
-        #[test]
-        fn unfiltered_admits_all_lock_states(
-            target in any::<u32>(),
-            lock in prop::option::of(any::<u32>()),
-        ) {
-            let candidate = match lock {
-                None => unlocked(1, 100),
-                Some(h) => locked(1, 100, h, OWNER_A),
-            };
-            prop_assert_eq!(
-                eligible_ids(&[candidate], target, LockFilter::Unfiltered),
-                vec![1]
-            );
-        }
-
-        /// Under `Policy(Exclude)`, eligibility is the exact complement of the locked-balance
-        /// predicate: an output is eligible for selection iff it is not counted as locked value
-        /// at the target height. Once the target height passes the lock expiry height the output
-        /// is eligible again with no unlock call, while the stale column value is ignored.
-        #[test]
-        fn exclude_selection_is_complement_of_locked_balance(
-            (target, lock) in any::<u32>().prop_flat_map(|t| (Just(t), arb_lock_expiry(t))),
-        ) {
-            let candidate = match lock {
-                None => unlocked(1, 100),
-                Some(h) => locked(1, 100, h, OWNER_A),
-            };
-            let eligible = !eligible_ids(
-                &[candidate],
-                target,
-                LockFilter::Policy(&LockedInputPolicy::Exclude),
+                named_params![
+                    ":settled": inputs.settled,
+                    ":block": inputs.block,
+                    ":anchor_height": inputs.anchor,
+                    ":prunable_window_scanned": inputs.window_scanned,
+                    ":anchor_available": inputs.anchor_available,
+                ],
+                |row| row.get::<_, Option<bool>>(0),
             )
-            .is_empty();
-            let locked_balance = model_locked(lock, target);
-            prop_assert!(
-                eligible ^ locked_balance,
-                "eligible = {eligible}, locked = {locked_balance} for lock {lock:?}, target {target}"
-            );
-        }
+            .unwrap()
+            .unwrap_or(false)
+        };
 
-        /// The lock-acquisition predicate matches its model: a lock slot is free when no
-        /// lock exists, when the existing lock has expired as of the chain tip, or when the
-        /// existing lock is held by the requesting owner; when the chain tip is unknown a
-        /// foreign lock can never be judged expired.
-        #[test]
-        fn lockable_matches_model(
-            (tip, lock) in prop::option::of(any::<u32>()).prop_flat_map(|tip| {
-                (Just(tip), arb_lock_expiry(tip.unwrap_or(u32::MAX / 2)))
-            }),
-            row_owner in arb_owner(),
-            requesting_owner in arb_owner(),
-        ) {
-            // A row with a lock height always records its owner; a row without one records
-            // no owner (the invariant maintained by lock/unlock/clear).
-            let row_owner = lock.map(|_| row_owner);
-            let expected = match lock {
-                None => true,
-                Some(h) => {
-                    tip.is_some_and(|tip| h <= tip) || row_owner == Some(requesting_owner)
-                }
-            };
-            prop_assert_eq!(
-                sql_lockable(lock, row_owner, tip, requesting_owner),
-                expected
-            );
-        }
+        let base: u32 = 2_000_000;
+        let spendable = || Inputs {
+            settled: Some(base + 10),
+            block: base,
+            anchor: Some(base + 20),
+            window_scanned: true,
+            anchor_available: true,
+        };
+        assert!(holds(spendable()));
+        assert!(!holds(Inputs {
+            settled: None,
+            ..spendable()
+        }));
+        assert!(!holds(Inputs {
+            window_scanned: false,
+            ..spendable()
+        }));
+        assert!(!holds(Inputs {
+            anchor_available: false,
+            ..spendable()
+        }));
+        assert!(!holds(Inputs {
+            block: base + 21,
+            ..spendable()
+        }));
+        assert!(!holds(Inputs {
+            anchor: None,
+            ..spendable()
+        }));
+    }
 
-        /// Same-owner re-locking is always permitted, regardless of expiry state and even
-        /// when the chain tip is unknown: this is what makes lock acquisition idempotent for
-        /// the flow that holds the lock.
-        #[test]
-        fn same_owner_relock_always_permitted(
-            (tip, lock) in prop::option::of(any::<u32>()).prop_flat_map(|tip| {
-                (Just(tip), arb_lock_expiry(tip.unwrap_or(u32::MAX / 2)))
-            }),
-            owner in arb_owner(),
-        ) {
-            let row_owner = lock.map(|_| owner);
-            prop_assert!(sql_lockable(lock, row_owner, tip, owner));
-        }
+    /// Check 5 holds when the note's settled height `s` reaches `min(a, E)`, and otherwise when
+    /// no range above `Scanned` overlaps `(s, min(a, E)]`.
+    #[test]
+    fn note_witness_region_scanned_condition_checks_only_the_uncovered_region() {
+        let st = TestBuilder::new()
+            .with_data_store_factory(TestDbFactory::default())
+            .with_account_from_sapling_activation(BlockHash([0; 32]))
+            .build();
+        let conn = st.wallet().conn();
 
-        /// No lock stealing: whenever an existing lock held by a DIFFERENT owner may be
-        /// replaced (as of chain tip `tip`), the output is already selectable at the
-        /// corresponding target height `tip + 1`. Acquiring a lock therefore never displaces
-        /// a foreign lock that still protects its output.
-        #[test]
-        fn lockable_implies_selectable(
-            (tip, lock) in (0..u32::MAX).prop_flat_map(|tip| {
-                (Just(tip), arb_lock_expiry(tip))
-            }),
-        ) {
-            let row_owner = lock.map(|_| [0xAA; 32]);
-            if sql_lockable(lock, row_owner, Some(tip), [0xBB; 32]) {
-                prop_assert!(exclude_eligible(lock, tip + 1));
-            }
-        }
+        // The scan queue holds one unscanned range, `[gap_start, gap_end)`.
+        let base: u32 = 2_000_000;
+        let gap_start = base + 100;
+        let gap_end = base + 120;
+        let tip_end = base + 1_000;
+        let scanned = priority_code(&ScanPriority::Scanned);
+        let historic = priority_code(&ScanPriority::Historic);
+        conn.execute("DELETE FROM scan_queue", []).unwrap();
+        conn.execute(
+            "INSERT INTO scan_queue (block_range_start, block_range_end, priority) VALUES
+                 (:base, :gap_start, :scanned),
+                 (:gap_start, :gap_end, :historic),
+                 (:gap_end, :tip_end, :scanned)",
+            named_params![
+                ":base": base,
+                ":gap_start": gap_start,
+                ":gap_end": gap_end,
+                ":tip_end": tip_end,
+                ":scanned": scanned,
+                ":historic": historic,
+            ],
+        )
+        .unwrap();
+
+        let region_scanned = |settled: u32, shard_end: Option<u32>, anchor: u32| -> bool {
+            conn.query_row(
+                &format!(
+                    "SELECT {} FROM (SELECT :settled AS witness_settled_height) rn
+                     LEFT OUTER JOIN (SELECT :shard_end AS subtree_end_height) shard",
+                    super::note_witness_region_scanned_condition()
+                ),
+                named_params![
+                    ":settled": settled,
+                    ":shard_end": shard_end,
+                    ":anchor_height": anchor,
+                ],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+
+        let anchor = base + 900;
+        // A completed shard that ends below the gap: the gap is outside the region.
+        assert!(region_scanned(base + 50, Some(base + 90), anchor));
+        // A completed shard whose remaining region `(s, E]` crosses the gap.
+        assert!(!region_scanned(base + 50, Some(base + 150), anchor));
+        // The settled height already reaches the shard's end, above the gap.
+        assert!(region_scanned(base + 150, Some(base + 150), anchor));
+        // An open shard: the region `(s, a]` crosses the gap, unless `s` is above it.
+        assert!(!region_scanned(base + 50, None, anchor));
+        assert!(region_scanned(base + 130, None, anchor));
+        // A settled height at or above the anchor covers the region even though the gap range
+        // spans heights on both sides of the anchor.
+        assert!(region_scanned(gap_end, None, gap_start + 5));
     }
 }

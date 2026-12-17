@@ -11,8 +11,13 @@ use std::{
 };
 use zcash_address::unified::{self, Encoding};
 
+use self::proposal::proposed_input;
+// `parse_standard_proposal` matches the input value's variants bare.
+use self::proposal::proposed_input::Value::*;
+use self::proposal::{PriorStepChange, PriorStepOutput, ReceivedOutput};
+
 use sapling::{self, Node, note::ExtractedNoteCommitment};
-use zcash_note_encryption::{COMPACT_NOTE_SIZE, EphemeralKeyBytes};
+use zcash_note_encryption::EphemeralKeyBytes;
 use zcash_primitives::{
     block::{BlockHash, BlockHeader},
     merkle_tree::read_commitment_tree,
@@ -32,7 +37,7 @@ use crate::{
         chain::ChainState,
         wallet::{ConfirmationsPolicy, TargetHeight, input_selection::LockFilter},
     },
-    fees::{ChangeValue, StandardFeeRule, TransactionBalance},
+    fees::{ChangeValue, DummyOutputCounts, StandardFeeRule, TransactionBalance},
     proposal::{
         Proposal, ProposalError, ShieldedInputs, Step, StepOutput, StepOutputIndex,
         produces_shielded_bundle,
@@ -125,6 +130,7 @@ impl compact_formats::CompactTx {
 
 /// An error indicating that a field of a compact format structure could not be parsed.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum CompactFormatError {
     /// A byte slice had an invalid length for the expected field.
     InvalidLength(TryFromSliceError),
@@ -174,7 +180,9 @@ impl<Proof> From<&sapling::bundle::OutputDescription<Proof>>
         compact_formats::CompactSaplingOutput {
             cmu: out.cmu().to_bytes().to_vec(),
             ephemeral_key: out.ephemeral_key().as_ref().to_vec(),
-            ciphertext: out.enc_ciphertext()[..COMPACT_NOTE_SIZE].to_vec(),
+            ciphertext: out.enc_ciphertext().as_ref()
+                [..sapling::note_encryption::COMPACT_NOTE_SIZE]
+                .to_vec(),
         }
     }
 }
@@ -211,6 +219,39 @@ impl compact_formats::CompactSaplingSpend {
     /// A convenience method that parses [`field@Self::nf`].
     pub fn nf(&self) -> Result<sapling::Nullifier, CompactFormatError> {
         sapling::Nullifier::from_slice(&self.nf).map_err(CompactFormatError::InvalidLength)
+    }
+}
+
+#[cfg(feature = "transparent-inputs")]
+impl compact_formats::CompactTxIn {
+    /// Returns the outpoint of the transparent output that this input spends.
+    ///
+    /// A convenience method that parses [`field@Self::prevout_txid`] and
+    /// [`field@Self::prevout_index`].
+    pub fn prevout(&self) -> Result<transparent::bundle::OutPoint, CompactFormatError> {
+        Ok(transparent::bundle::OutPoint::new(
+            self.prevout_txid[..]
+                .try_into()
+                .map_err(CompactFormatError::InvalidLength)?,
+            self.prevout_index,
+        ))
+    }
+}
+
+#[cfg(feature = "transparent-inputs")]
+impl compact_formats::TxOut {
+    /// Returns the transparent output that this message describes.
+    ///
+    /// A convenience method that parses [`field@Self::value`] and [`field@Self::script_pub_key`].
+    ///
+    /// # Errors
+    /// Returns [`CompactFormatError::InvalidValue`] if the value is not a valid amount of
+    /// zatoshis.
+    pub fn to_txout(&self) -> Result<transparent::bundle::TxOut<Zatoshis>, CompactFormatError> {
+        Ok(transparent::bundle::TxOut::new(
+            Zatoshis::from_u64(self.value).map_err(|_| CompactFormatError::InvalidValue)?,
+            transparent::address::Script(zcash_script::script::Code(self.script_pub_key.clone())),
+        ))
     }
 }
 
@@ -283,7 +324,9 @@ impl<SpendAuth> From<&orchard::Action<SpendAuth>> for compact_formats::CompactOr
             nullifier: action.nullifier().to_bytes().to_vec(),
             cmx: action.cmx().to_bytes().to_vec(),
             ephemeral_key: action.encrypted_note().epk_bytes.to_vec(),
-            ciphertext: action.encrypted_note().enc_ciphertext[..COMPACT_NOTE_SIZE].to_vec(),
+            ciphertext: action.encrypted_note().enc_ciphertext.as_ref()
+                [..orchard::note_encryption::COMPACT_NOTE_SIZE]
+                .to_vec(),
         }
     }
 }
@@ -361,7 +404,8 @@ impl service::LightdInfo {
         if self.donation_address.is_empty() {
             None
         } else {
-            let (network_type, address) = unified::Address::decode(&self.donation_address).ok()?;
+            let (network_type, _revision, address) =
+                unified::Address::decode(&self.donation_address).ok()?;
             (Some(network_type) == self.chain_name()).then_some(address)
         }
     }
@@ -441,22 +485,18 @@ impl service::TreeState {
     ///
     /// [`scan_cached_blocks`]: crate::data_api::chain::scan_cached_blocks
     pub fn to_chain_state(&self) -> io::Result<ChainState> {
-        let mut hash_bytes = hex::decode(&self.hash).map_err(|e| {
+        let hash = BlockHash::from_hex(&self.hash).map_err(|e| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Block hash is not valid hex: {e:?}"),
+                format!("Invalid block hash: {e}"),
             )
         })?;
-        // Zcashd hex strings for block hashes are byte-reversed.
-        hash_bytes.reverse();
 
         Ok(ChainState::new(
             self.height
                 .try_into()
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid block height"))?,
-            BlockHash::try_from_slice(&hash_bytes).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "Invalid block hash length.")
-            })?,
+            hash,
             self.sapling_tree()?.to_frontier(),
             #[cfg(feature = "orchard")]
             self.orchard_tree()?.to_frontier(),
@@ -472,6 +512,7 @@ pub const PROPOSAL_SER_V1: u32 = 1;
 /// Errors that can occur in the process of decoding a [`Proposal`] from its protobuf
 /// representation.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ProposalDecodingError<DbError> {
     /// The encoded proposal contained no steps.
     NoSteps,
@@ -660,8 +701,6 @@ impl proposal::Proposal {
     /// Serializes a [`Proposal`] based upon a supported [`StandardFeeRule`] to its protobuf
     /// representation.
     pub fn from_standard_proposal<NoteRef>(value: &Proposal<StandardFeeRule, NoteRef>) -> Self {
-        use proposal::proposed_input;
-        use proposal::{PriorStepChange, PriorStepOutput, ReceivedOutput};
         let steps = value
             .steps()
             .iter()
@@ -679,7 +718,7 @@ impl proposal::Proposal {
                             txid: utxo.outpoint().hash().to_vec(),
                             value_pool: proposal::ValuePool::Transparent.into(),
                             index: utxo.outpoint().n(),
-                            value: utxo.txout().value().into(),
+                            value: utxo.value().into(),
                         })),
                     })
                     .chain(step.shielded_inputs().iter().flat_map(|s_in| {
@@ -749,6 +788,28 @@ impl proposal::Proposal {
                         })
                         .collect(),
                     fee_required: step.balance().fee_required().into(),
+                    dummy_outputs: step.balance().dummy_outputs().map(|counts| {
+                        proposal::DummyOutputs {
+                            sapling: counts
+                                .sapling()
+                                .try_into()
+                                .expect("Sapling dummy-output count fits into u32"),
+                            #[cfg(feature = "orchard")]
+                            orchard: counts
+                                .orchard()
+                                .try_into()
+                                .expect("Orchard dummy-output count fits into u32"),
+                            #[cfg(not(feature = "orchard"))]
+                            orchard: 0,
+                            #[cfg(feature = "orchard")]
+                            ironwood: counts
+                                .ironwood()
+                                .try_into()
+                                .expect("Ironwood dummy-output count fits into u32"),
+                            #[cfg(not(feature = "orchard"))]
+                            ironwood: 0,
+                        }
+                    }),
                 });
 
                 proposal::ProposalStep {
@@ -794,7 +855,6 @@ impl proposal::Proposal {
         ParamsT: consensus::Parameters,
         DbT: InputSource<Error = DbError>,
     {
-        use self::proposal::proposed_input::Value::*;
         match self.proto_version {
             PROPOSAL_SER_V1 => {
                 let fee_rule = match self.fee_rule() {
@@ -1011,6 +1071,21 @@ impl proposal::Proposal {
                             .map_err(|_| ProposalDecodingError::BalanceInvalid)?,
                     )
                     .map_err(|_| ProposalDecodingError::BalanceInvalid)?;
+                    let balance = match proto_balance.dummy_outputs.as_ref() {
+                        Some(counts) => {
+                            #[cfg(feature = "orchard")]
+                            let dummy_outputs = DummyOutputCounts::new(
+                                counts.sapling as usize,
+                                counts.orchard as usize,
+                                counts.ironwood as usize,
+                            );
+                            #[cfg(not(feature = "orchard"))]
+                            let dummy_outputs = DummyOutputCounts::new(counts.sapling as usize);
+                            balance.with_dummy_outputs(dummy_outputs)
+                        }
+                        // Older proposals did not explicitly model their dummy outputs.
+                        None => balance,
+                    };
 
                     // The `anchorHeight` field's zero value is the wire sentinel for a step that
                     // carries no anchor. Only a purely transparent step may lack one: any step that
@@ -1071,13 +1146,10 @@ impl proposal::Proposal {
                 let proposed_version = self
                     .proposed_version
                     .map(|header| {
-                        if header == TxVersion::V5.header() {
-                            Ok(TxVersion::V5)
-                        } else if header == TxVersion::V6.header() {
-                            Ok(TxVersion::V6)
-                        } else {
-                            Err(ProposalDecodingError::ProposedVersionInvalid(header))
-                        }
+                        [TxVersion::V5, TxVersion::V6, TxVersion::V7]
+                            .into_iter()
+                            .find(|version| version.header() == header)
+                            .ok_or(ProposalDecodingError::ProposedVersionInvalid(header))
                     })
                     .transpose()?;
 
@@ -1105,5 +1177,51 @@ impl service::compact_tx_streamer_client::CompactTxStreamerClient<tonic::transpo
     {
         let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
         Ok(Self::new(conn))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zcash_primitives::block::BlockHash;
+
+    use super::service;
+
+    /// An arbitrary block height for the tree states under test.
+    const TREE_STATE_HEIGHT: u64 = 415_000;
+
+    #[test]
+    fn to_chain_state_parses_block_hash() {
+        /// A block hash whose bytes in internal (little-endian) order are `0x00, 0x01, ..., 0x1f`.
+        const ASCENDING_BLOCK_HASH: BlockHash = BlockHash([
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
+        ]);
+
+        /// [`ASCENDING_BLOCK_HASH`] in the byte-reversed hex form served by lightwalletd.
+        const ASCENDING_BLOCK_HASH_HEX: &str =
+            "1f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100";
+
+        let tree_state = service::TreeState {
+            height: TREE_STATE_HEIGHT,
+            hash: ASCENDING_BLOCK_HASH_HEX.into(),
+            ..Default::default()
+        };
+        let chain_state = tree_state.to_chain_state().unwrap();
+        assert_eq!(chain_state.block_hash(), ASCENDING_BLOCK_HASH);
+    }
+
+    #[test]
+    fn to_chain_state_rejects_malformed_block_hash() {
+        let one_byte_short = "00".repeat(31);
+        let not_hex = "zz".repeat(32);
+        for hash in ["", "00", one_byte_short.as_str(), not_hex.as_str()] {
+            let tree_state = service::TreeState {
+                height: TREE_STATE_HEIGHT,
+                hash: hash.into(),
+                ..Default::default()
+            };
+            assert!(tree_state.to_chain_state().is_err(), "accepted {hash:?}");
+        }
     }
 }

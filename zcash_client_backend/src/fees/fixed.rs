@@ -2,14 +2,19 @@
 
 use core::marker::PhantomData;
 
-use zcash_primitives::transaction::fees::{fixed::FeeRule as FixedFeeRule, transparent};
+use zcash_primitives::transaction::{
+    TxVersion,
+    fees::{fixed::FeeRule as FixedFeeRule, transparent},
+};
 use zcash_protocol::{
-    ShieldedPool, consensus,
+    ShieldedPool,
+    consensus::{self, BlockHeight},
     memo::MemoBytes,
     value::{BalanceError, Zatoshis},
 };
 
-use crate::data_api::{InputSource, wallet::TargetHeight};
+use crate::data_api::anchor_retention::PoolMigrationParams;
+use crate::data_api::{ChangeReceivers, InputSource, wallet::TargetHeight};
 
 use super::{
     ChangeError, ChangeStrategy, DustOutputPolicy, EphemeralBalance, SplitPolicy,
@@ -22,6 +27,8 @@ use super::{
 use super::TransparentChangePolicy;
 #[cfg(feature = "orchard")]
 use super::orchard as orchard_fees;
+#[cfg(feature = "orchard")]
+use zcash_primitives::transaction::builder::BundlePadding;
 
 /// A change strategy that proposes change as a single output. The output pool is chosen
 /// as the most current pool that avoids unnecessary pool-crossing (with a specified
@@ -61,11 +68,10 @@ impl<I> SingleOutputChangeStrategy<I> {
     }
 
     /// Sets the [`TransparentChangePolicy`] to be used by this change strategy, determining
-    /// whether change may be returned to the transparent pool when the flows of the transaction
-    /// under construction are fully transparent.
+    /// whether change may be returned to the transparent pool. Each variant of
+    /// [`TransparentChangePolicy`] states the transactions to which it applies.
     ///
-    /// The default is [`TransparentChangePolicy::ShieldChange`]. This policy has no effect on
-    /// transactions that involve any shielded flows.
+    /// The default is [`TransparentChangePolicy::ShieldChange`].
     #[cfg(feature = "transparent-inputs")]
     pub fn with_transparent_change_policy(
         mut self,
@@ -80,33 +86,41 @@ impl<I: InputSource> ChangeStrategy for SingleOutputChangeStrategy<I> {
     type FeeRule = FixedFeeRule;
     type Error = BalanceError;
     type MetaSource = I;
-    type AccountMetaT = ();
+    type AccountMetaT = ChangeReceivers;
 
     fn fee_rule(&self) -> &Self::FeeRule {
         &self.fee_rule
     }
 
-    fn fetch_wallet_meta(
+    fn dust_output_policy(&self) -> &DustOutputPolicy {
+        &self.dust_output_policy
+    }
+
+    fn fetch_wallet_meta<P: consensus::Parameters>(
         &self,
-        _meta_source: &Self::MetaSource,
-        _account: <Self::MetaSource as InputSource>::AccountId,
+        _params: &P,
+        meta_source: &Self::MetaSource,
+        account: <Self::MetaSource as InputSource>::AccountId,
         _target_height: TargetHeight,
         _exclude: &[<Self::MetaSource as crate::data_api::InputSource>::NoteRef],
     ) -> Result<Self::AccountMetaT, <Self::MetaSource as crate::data_api::InputSource>::Error> {
-        Ok(())
+        meta_source.get_change_receivers(account)
     }
 
     fn compute_balance<P: consensus::Parameters, NoteRefT: Clone>(
         &self,
         params: &P,
         target_height: TargetHeight,
+        tx_version: TxVersion,
+        anchor_height: BlockHeight,
+        zip318: &PoolMigrationParams,
         transparent_inputs: &[impl transparent::InputView],
         transparent_outputs: &[impl transparent::OutputView],
         sapling: &impl sapling_fees::BundleView<NoteRefT>,
         #[cfg(feature = "orchard")] orchard: &impl orchard_fees::BundleView<NoteRefT>,
         #[cfg(feature = "orchard")] ironwood: &impl orchard_fees::BundleView<NoteRefT>,
         ephemeral_balance: Option<EphemeralBalance>,
-        _wallet_meta: &Self::AccountMetaT,
+        wallet_meta: &Self::AccountMetaT,
     ) -> Result<TransactionBalance, ChangeError<Self::Error, NoteRefT>> {
         let split_policy = SplitPolicy::single_output();
         let cfg = SinglePoolBalanceConfig::new(
@@ -125,7 +139,9 @@ impl<I: InputSource> ChangeStrategy for SingleOutputChangeStrategy<I> {
         single_pool_output_balance(
             cfg,
             None,
+            wallet_meta,
             target_height,
+            tx_version,
             transparent_inputs,
             transparent_outputs,
             sapling,
@@ -135,7 +151,9 @@ impl<I: InputSource> ChangeStrategy for SingleOutputChangeStrategy<I> {
             ironwood,
             // The fixed-fee strategy has no unpadded opt-in; keep the padded default.
             #[cfg(feature = "orchard")]
-            ::orchard::builder::BundleType::DEFAULT,
+            BundlePadding::DEFAULT,
+            anchor_height,
+            zip318,
             self.change_memo.as_ref(),
             ephemeral_balance,
         )
@@ -144,10 +162,17 @@ impl<I: InputSource> ChangeStrategy for SingleOutputChangeStrategy<I> {
 
 #[cfg(test)]
 mod tests {
+    // Fixtures are pre-Revision-2 (no NU7 activation), where the fee is the 5000-zatoshi constant.
+    #![allow(deprecated)]
+
+    use crate::data_api::anchor_retention::{AnchorRetentionInterval, PoolMigrationParams};
+    use crate::fees::tests::all_change_receivers;
     use ::transparent::bundle::TxOut;
-    use zcash_primitives::transaction::fees::{
-        fixed::FeeRule as FixedFeeRule, zip317::MINIMUM_FEE,
+    use zcash_primitives::transaction::{
+        TxVersion,
+        fees::{fixed::FeeRule as FixedFeeRule, zip317::MINIMUM_FEE},
     };
+    use zcash_protocol::consensus::BlockHeight;
     use zcash_protocol::{
         ShieldedPool,
         consensus::{Network, NetworkUpgrade, Parameters},
@@ -183,8 +208,14 @@ mod tests {
                 .activation_height(NetworkUpgrade::Nu5)
                 .unwrap()
                 .into(),
+            TxVersion::V5,
+            BlockHeight::from_u32(1),
+            &PoolMigrationParams::new(
+                zcash_protocol::zip318::BlockSpacing::UNIFORM,
+                AnchorRetentionInterval::ZIP_318,
+            ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[TestSaplingInput {
@@ -198,7 +229,7 @@ mod tests {
             #[cfg(feature = "orchard")]
             &orchard_fees::EmptyBundleView,
             None,
-            &(),
+            &all_change_receivers(),
         );
 
         assert_matches!(
@@ -226,8 +257,14 @@ mod tests {
                 .activation_height(NetworkUpgrade::Nu5)
                 .unwrap()
                 .into(),
+            TxVersion::V5,
+            BlockHeight::from_u32(1),
+            &PoolMigrationParams::new(
+                zcash_protocol::zip318::BlockSpacing::UNIFORM,
+                AnchorRetentionInterval::ZIP_318,
+            ),
             &[] as &[TestTransparentInput],
-            &[] as &[TxOut],
+            &[] as &[TxOut<Zatoshis>],
             &(
                 sapling::builder::BundleType::DEFAULT,
                 &[
@@ -248,7 +285,7 @@ mod tests {
             #[cfg(feature = "orchard")]
             &orchard_fees::EmptyBundleView,
             None,
-            &(),
+            &all_change_receivers(),
         );
 
         assert_matches!(

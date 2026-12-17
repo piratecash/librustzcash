@@ -1,10 +1,8 @@
 //! Functions for initializing the various databases.
 
-use std::borrow::BorrowMut;
-use std::fmt;
-use std::rc::Rc;
+use std::{borrow::BorrowMut, fmt, rc::Rc};
 
-use rand_core::RngCore;
+use rand_core::Rng;
 use regex::Regex;
 use schemerz::{Migrator, MigratorError};
 use schemerz_rusqlite::{RusqliteAdapter, RusqliteMigration};
@@ -13,13 +11,13 @@ use shardtree::error::ShardTreeError;
 use uuid::Uuid;
 
 use zcash_client_backend::data_api::{SeedRelevance, WalletRead};
-use zcash_keys::keys::AddressGenerationError;
+use zcash_keys::{encoding::UnifiedEncodingError, keys::AddressGenerationError};
 use zcash_protocol::{consensus, value::BalanceError};
 
 use self::migrations::verify_network_compatibility;
 
 use super::commitment_tree;
-use crate::{WalletDb, error::SqliteClientError, util::Clock};
+use crate::{AccountUuid, WalletDb, error::SqliteClientError, util::Clock};
 
 pub mod migrations;
 
@@ -30,6 +28,7 @@ const MIGRATIONS_TABLE: &str = "schemer_migrations";
 
 /// Errors that can occur when applying migrations to the wallet database.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum WalletMigrationError {
     /// A feature required by the wallet database is not supported by the version of
     /// SQLite that the migration is running against.
@@ -67,6 +66,14 @@ pub enum WalletMigrationError {
     /// Reverting the specified migration is not supported.
     CannotRevert(Uuid),
 
+    /// The stored unified viewing key of the account cannot be decoded.
+    UnparsableViewingKey(AccountUuid, zcash_address::unified::ParseError),
+
+    /// The stored unified viewing key of the account has a P2SH viewing key item that holds
+    /// the same public key more than once. This version of the crate cannot decode such a
+    /// key, so the account must be removed with an earlier version before the migration.
+    RepeatedP2shPublicKey(AccountUuid),
+
     /// Some other unexpected violation of database business rules occurred
     Other(Box<SqliteClientError>),
 }
@@ -86,6 +93,12 @@ impl From<BalanceError> for WalletMigrationError {
 impl From<ShardTreeError<commitment_tree::Error>> for WalletMigrationError {
     fn from(e: ShardTreeError<commitment_tree::Error>) -> Self {
         WalletMigrationError::CommitmentTree(Box::new(e))
+    }
+}
+
+impl From<UnifiedEncodingError> for WalletMigrationError {
+    fn from(e: UnifiedEncodingError) -> Self {
+        WalletMigrationError::Other(Box::new(SqliteClientError::UnifiedEncoding(e)))
     }
 }
 
@@ -145,6 +158,20 @@ impl fmt::Display for WalletMigrationError {
             WalletMigrationError::CannotRevert(uuid) => {
                 write!(f, "Reverting migration {uuid} is not supported")
             }
+            WalletMigrationError::UnparsableViewingKey(account, e) => {
+                write!(
+                    f,
+                    "The viewing key of account {} cannot be decoded: {e}",
+                    account.expose_uuid(),
+                )
+            }
+            WalletMigrationError::RepeatedP2shPublicKey(account) => {
+                write!(
+                    f,
+                    "The P2SH viewing key item of account {} holds the same public key more than once",
+                    account.expose_uuid(),
+                )
+            }
             WalletMigrationError::Other(err) => {
                 write!(f, "Unexpected violation of database business rules: {err}")
             }
@@ -160,6 +187,7 @@ impl std::error::Error for WalletMigrationError {
             WalletMigrationError::CommitmentTree(e) => Some(e),
             WalletMigrationError::AddressGeneration(e) => Some(e),
             WalletMigrationError::Other(e) => Some(e),
+            WalletMigrationError::UnparsableViewingKey(_, e) => Some(e),
             _ => None,
         }
     }
@@ -190,7 +218,27 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
         SqliteClientError::Io(e) => WalletMigrationError::CorruptedData(e.to_string()),
         SqliteClientError::InvalidMemo(e) => WalletMigrationError::CorruptedData(e.to_string()),
         SqliteClientError::AddressGeneration(e) => WalletMigrationError::AddressGeneration(e),
+        SqliteClientError::UnifiedEncoding(e) => {
+            WalletMigrationError::Other(Box::new(SqliteClientError::UnifiedEncoding(e)))
+        }
         SqliteClientError::BadAccountData(e) => WalletMigrationError::CorruptedData(e),
+        #[cfg(feature = "transparent-inputs")]
+        e @ SqliteClientError::UnsupportedStoredAddressScope(_) => {
+            WalletMigrationError::Other(Box::new(e))
+        }
+        #[cfg(feature = "transparent-inputs")]
+        e @ SqliteClientError::UnparsableRedeemScript(_) => {
+            WalletMigrationError::Other(Box::new(e))
+        }
+        #[cfg(feature = "transparent-inputs")]
+        e @ (SqliteClientError::InvalidStoredPublicKeyLength
+        | SqliteClientError::StandaloneAddressesNotSupported) => {
+            WalletMigrationError::Other(Box::new(e))
+        }
+        #[cfg(feature = "transparent-inputs")]
+        e @ SqliteClientError::Zip48Address(_) => WalletMigrationError::Other(Box::new(e)),
+        #[cfg(feature = "zip-48")]
+        e @ SqliteClientError::Zip48(_) => WalletMigrationError::Other(Box::new(e)),
         SqliteClientError::CommitmentTree(e) => WalletMigrationError::CommitmentTree(Box::new(e)),
         SqliteClientError::UnsupportedPoolType(pool) => WalletMigrationError::CorruptedData(
             format!("Wallet DB contains unsupported pool type {pool}"),
@@ -199,13 +247,16 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
         SqliteClientError::TableNotEmpty => unreachable!("wallet already initialized"),
         SqliteClientError::BlockConflict(_)
         | SqliteClientError::NonSequentialBlocks
+        | SqliteClientError::DivergedCheckpoints { .. }
         | SqliteClientError::PutBlocksCommitmentTree { .. }
         | SqliteClientError::TruncateCommitmentTree { .. }
         | SqliteClientError::RequestedRewindInvalid { .. }
+        | SqliteClientError::PruneAboveWalletBirthday { .. }
         | SqliteClientError::KeyDerivationError(_)
         | SqliteClientError::Zip32AccountIndexOutOfRange
         | SqliteClientError::AccountCollision(_)
-        | SqliteClientError::CacheMiss(_) => {
+        | SqliteClientError::CacheMiss(_)
+        | SqliteClientError::BackendError(_) => {
             unreachable!("we only call WalletRead methods; mutations can't occur")
         }
         #[cfg(feature = "transparent-inputs")]
@@ -225,6 +276,8 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
         SqliteClientError::ReachedGapLimit(..) => {
             unreachable!("we don't do ephemeral address tracking")
         }
+        #[cfg(feature = "zip-48")]
+        e @ SqliteClientError::MultipleChangeAddresses => WalletMigrationError::Other(Box::new(e)),
         SqliteClientError::DiversifierIndexReuse(i, _) => {
             WalletMigrationError::CorruptedData(format!(
                 "invalid attempt to overwrite address at diversifier index {}",
@@ -261,6 +314,12 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
         SqliteClientError::FeeRuleError(_) => {
             unreachable!("we don't use fee rules in migrations")
         }
+        #[cfg(feature = "transparent-inputs")]
+        e @ (SqliteClientError::PqReceiverGap { .. }
+        | SqliteClientError::PqReceiverMismatch(_)
+        | SqliteClientError::PqReceiverConflict(_)
+        | SqliteClientError::PqReceiversNotProvisioned(_)
+        | SqliteClientError::PqWindowFull(_)) => WalletMigrationError::Other(Box::new(e)),
     }
 }
 
@@ -308,7 +367,7 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
 /// # use std::error::Error;
 /// # use secrecy::SecretVec;
 /// # use tempfile::NamedTempFile;
-/// use rand_core::OsRng;
+/// use rand::{rand_core::UnwrapErr, rngs::SysRng};
 /// use zcash_protocol::consensus::Network;
 /// use zcash_client_sqlite::{
 ///     WalletDb,
@@ -320,7 +379,7 @@ fn sqlite_client_error_to_wallet_migration_error(e: SqliteClientError) -> Wallet
 /// # let data_file = NamedTempFile::new().unwrap();
 /// # let get_data_db_path = || data_file.path();
 /// # let load_seed = || -> Result<_, String> { Ok(SecretVec::new(vec![])) };
-/// let mut db = WalletDb::for_path(get_data_db_path(), Network::TestNetwork, SystemClock, OsRng)?;
+/// let mut db = WalletDb::for_path(get_data_db_path(), Network::TestNetwork, SystemClock, UnwrapErr(SysRng))?;
 /// match init_wallet_db(&mut db, None) {
 ///     Err(e)
 ///         if matches!(
@@ -346,7 +405,7 @@ pub fn init_wallet_db<
     C: BorrowMut<rusqlite::Connection>,
     P: consensus::Parameters + 'static,
     CL: Clock + Clone + 'static,
-    R: RngCore + Clone + 'static,
+    R: Rng + Clone + 'static,
 >(
     wdb: &mut WalletDb<C, P, CL, R>,
     seed: Option<SecretVec<u8>>,
@@ -404,7 +463,7 @@ pub fn init_wallet_db<
 /// # use std::error::Error;
 /// # use secrecy::SecretVec;
 /// # use tempfile::NamedTempFile;
-/// use rand_core::OsRng;
+/// use rand::{rand_core::UnwrapErr, rngs::SysRng};
 /// use zcash_protocol::consensus::Network;
 /// use zcash_client_sqlite::{
 ///     WalletDb,
@@ -416,7 +475,7 @@ pub fn init_wallet_db<
 /// # let data_file = NamedTempFile::new().unwrap();
 /// # let get_data_db_path = || data_file.path();
 /// # let load_seed = || -> Result<_, String> { Ok(SecretVec::new(vec![])) };
-/// let mut db = WalletDb::for_path(get_data_db_path(), Network::TestNetwork, SystemClock, OsRng)?;
+/// let mut db = WalletDb::for_path(get_data_db_path(), Network::TestNetwork, SystemClock, UnwrapErr(SysRng))?;
 /// match WalletMigrator::new().init_or_migrate(&mut db) {
 ///     Err(e)
 ///         if matches!(
@@ -500,7 +559,16 @@ impl WalletMigrator {
     /// In order to enable anchoring your external migrations correctly with respect to
     /// this library's internal migrations, we provide constants in the [`migrations`]
     /// module (for each release that adds a migration) which you can include within your
-    /// [`schemerz::Migration::dependencies`] set.
+    /// [`schemerz::Migration::dependencies`] set. Prefer these release constants: each
+    /// names a state of the migration graph that a published release exposed, so it is
+    /// unaffected by the migrations that later releases add.
+    ///
+    /// When no released state is precise enough — most commonly when your migration
+    /// depends on schema that has been added since the most recent release — the
+    /// `migrations::ids` module, behind the `unstable` feature, provides the identifier
+    /// of each individual internal migration. Those identifiers are for developing
+    /// against unreleased schema; move the anchor to the release constant that covers
+    /// it once that release exists.
     ///
     /// Each migration runs inside a database transaction, which has the following
     /// implications:
@@ -532,7 +600,7 @@ impl WalletMigrator {
         C: BorrowMut<rusqlite::Connection>,
         P: consensus::Parameters + 'static,
         CL: Clock + Clone + 'static,
-        R: RngCore + Clone + 'static,
+        R: Rng + Clone + 'static,
     >(
         self,
         wdb: &mut WalletDb<C, P, CL, R>,
@@ -546,7 +614,7 @@ impl WalletMigrator {
         C: BorrowMut<rusqlite::Connection>,
         P: consensus::Parameters + 'static,
         CL: Clock + Clone + 'static,
-        R: RngCore + Clone + 'static,
+        R: Rng + Clone + 'static,
     >(
         self,
         wdb: &mut WalletDb<C, P, CL, R>,
@@ -566,7 +634,7 @@ fn init_wallet_db_internal<
     C: BorrowMut<rusqlite::Connection>,
     P: consensus::Parameters + 'static,
     CL: Clock + Clone + 'static,
-    R: RngCore + Clone + 'static,
+    R: Rng + Clone + 'static,
 >(
     wdb: &mut WalletDb<C, P, CL, R>,
     seed: Option<SecretVec<u8>>,
@@ -696,7 +764,7 @@ fn verify_sqlite_version_compatibility(
 
 #[cfg(test)]
 pub(crate) mod testing {
-    use rand::RngCore;
+    use rand::Rng;
     use schemerz::MigratorError;
     use secrecy::SecretVec;
     use uuid::Uuid;
@@ -709,7 +777,7 @@ pub(crate) mod testing {
     pub(crate) fn init_wallet_db<
         P: consensus::Parameters + 'static,
         CL: Clock + Clone + 'static,
-        R: RngCore + Clone + 'static,
+        R: Rng + Clone + 'static,
     >(
         wdb: &mut WalletDb<rusqlite::Connection, P, CL, R>,
         seed: Option<SecretVec<u8>>,
@@ -720,7 +788,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use rand::RngCore;
+    use rand::Rng;
     use rusqlite::{self, Connection, ToSql, named_params};
     use secrecy::Secret;
 
@@ -753,12 +821,13 @@ mod tests {
         super::WalletMigrationError,
         crate::wallet::{self, PoolType, pool_code},
         zcash_address::test_vectors,
-        zcash_client_backend::data_api::WalletWrite,
+        zcash_client_backend::data_api::{AccountBirthday, AccountSource, WalletRead, WalletWrite},
+        zcash_keys::address::TransparentReceiver,
+        zcash_primitives::block::BlockHash,
         zip32::DiversifierIndex,
     };
 
-    #[cfg(all(zcash_unstable = "nu7", feature = "zip-233"))]
-    use zcash_protocol::value::Zatoshis;
+    use regex::Regex;
 
     pub(crate) fn describe_tables(conn: &Connection) -> Result<Vec<String>, rusqlite::Error> {
         let result = conn
@@ -769,24 +838,29 @@ mod tests {
         Ok(result)
     }
 
+    /// A schema statement's text with each parenthesis and comma surrounded by whitespace and every
+    /// run of whitespace (including newlines) collapsed to a single space, so that two statements
+    /// are compared for what they declare rather than how they were laid out.
+    ///
+    /// The comma is punctuation for the same reason the parentheses are, and it is load-bearing
+    /// here: SQLite's `ALTER TABLE ... ADD COLUMN` splices the new definition into the stored text
+    /// just before the closing parenthesis, so a repaired schema separates its last two columns
+    /// with `\n        , ` where the `CREATE TABLE` that states the same shape writes `,\n`.
+    pub(crate) fn normalize_sql(s: &str) -> String {
+        let re = Regex::new(r"\s+").unwrap();
+        let re_punct = Regex::new(r"([(),])").unwrap();
+        re.replace_all(&re_punct.replace_all(s, " $1 "), " ")
+            .trim()
+            .to_string()
+    }
+
     #[test]
     fn verify_schema() {
         let st = TestBuilder::new()
             .with_data_store_factory(TestDbFactory::default())
             .build();
 
-        use regex::Regex;
-        let re = Regex::new(r"\s+").unwrap();
-        let re_paren = Regex::new(r"([\(\)])").unwrap();
-
-        // Surround each opening or closing parenthesis character with whitespace, and then
-        // replace each occurrence of any amount of whitespace (including newlines) with a single
-        // space.
-        let normalize = |s: &str| -> String {
-            re.replace_all(&re_paren.replace_all(s, " $1 "), " ")
-                .trim()
-                .to_string()
-        };
+        let normalize = normalize_sql;
 
         let expected_tables = vec![
             db::TABLE_ACCOUNTS,
@@ -804,6 +878,7 @@ mod tests {
             db::TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_DIRECT_FUNDING,
             db::TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_INPUTS,
             db::TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_OUTPUTS,
+            db::TABLE_ORCHARD_IRONWOOD_MIGRATION_SPEND_NULLIFIERS,
             db::TABLE_ORCHARD_IRONWOOD_MIGRATION_TRANSACTION_DEPS,
             db::TABLE_ORCHARD_IRONWOOD_MIGRATION_TRANSACTIONS,
             db::TABLE_ORCHARD_IRONWOOD_MIGRATIONS,
@@ -828,10 +903,13 @@ mod tests {
             db::TABLE_TRANSACTIONS,
             db::TABLE_TRANSPARENT_RECEIVED_OUTPUT_SPENDS,
             db::TABLE_TRANSPARENT_RECEIVED_OUTPUTS,
+            db::TABLE_TRANSPARENT_SPEND_LOCATOR_MAP,
             db::TABLE_TRANSPARENT_SPEND_MAP,
             db::TABLE_TRANSPARENT_SPEND_SEARCH_QUEUE,
+            db::TABLE_TRANSPARENT_TX_ADDRESS_OBSERVATIONS,
             db::TABLE_TX_LOCATOR_MAP,
             db::TABLE_TX_RETRIEVAL_QUEUE,
+            db::TABLE_ZIP48_ACCOUNT_DESCRIPTORS,
         ];
 
         let rows = describe_tables(&st.wallet().db().conn).unwrap();
@@ -852,6 +930,7 @@ mod tests {
             db::INDEX_ADDRESSES_ACCOUNTS,
             db::INDEX_ADDRESSES_CACHED_TRANSPARENT_RECEIVER_ADDRESS,
             db::INDEX_ADDRESSES_INDICES,
+            db::INDEX_ADDRESSES_PQ_INDICES,
             db::INDEX_ADDRESSES_PUBKEYS,
             db::INDEX_ADDRESSES_T_INDICES,
             db::INDEX_IRONWOOD_RNS_NOTE,
@@ -859,7 +938,7 @@ mod tests {
             db::INDEX_IRONWOOD_RECEIVED_NOTES_ACCOUNT,
             db::INDEX_IRONWOOD_RECEIVED_NOTES_ADDRESS,
             db::INDEX_IRONWOOD_RECEIVED_NOTES_TX,
-            db::INDEX_IRONWOOD_RECEIVED_NOTES_WITNESS_STABILIZED,
+            db::INDEX_IRONWOOD_RECEIVED_NOTES_WITNESS_SETTLED_HEIGHT,
             db::INDEX_NF_MAP_LOCATOR_IDX,
             db::INDEX_ORCHARD_IRONWOOD_MIGRATION_TX_DUE,
             db::INDEX_ORCHARD_IRONWOOD_MIGRATIONS_ACCOUNT,
@@ -868,13 +947,13 @@ mod tests {
             db::INDEX_ORCHARD_RECEIVED_NOTES_ACCOUNT,
             db::INDEX_ORCHARD_RECEIVED_NOTES_ADDRESS,
             db::INDEX_ORCHARD_RECEIVED_NOTES_TX,
-            db::INDEX_ORCHARD_RECEIVED_NOTES_WITNESS_STABILIZED,
+            db::INDEX_ORCHARD_RECEIVED_NOTES_WITNESS_SETTLED_HEIGHT,
             db::INDEX_SAPLING_RNS_NOTE,
             db::INDEX_SAPLING_RNS_TX,
             db::INDEX_SAPLING_RECEIVED_NOTES_ACCOUNT,
             db::INDEX_SAPLING_RECEIVED_NOTES_ADDRESS,
             db::INDEX_SAPLING_RECEIVED_NOTES_TX,
-            db::INDEX_SAPLING_RECEIVED_NOTES_WITNESS_STABILIZED,
+            db::INDEX_SAPLING_RECEIVED_NOTES_WITNESS_SETTLED_HEIGHT,
             db::INDEX_SENT_NOTES_FROM_ACCOUNT,
             db::INDEX_SENT_NOTES_TO_ACCOUNT,
             db::INDEX_SENT_NOTES_TX,
@@ -884,8 +963,10 @@ mod tests {
             db::INDEX_TRANSPARENT_RECEIVED_OUTPUTS_ADDRESS,
             db::INDEX_TRANSPARENT_RECEIVED_OUTPUTS_TX,
             db::INDEX_TRANSPARENT_RECEIVED_OUTPUTS_VALUE_ZAT,
+            db::INDEX_TRANSPARENT_SPEND_LOCATOR_IDX,
             db::INDEX_TRANSPARENT_SPEND_MAP_TX,
             db::INDEX_TRANSPARENT_SPEND_SEARCH_TX,
+            db::INDEX_TRANSPARENT_TX_ADDRESS_OBSERVATIONS_ADDRESS,
             db::INDEX_TX_RETIREVAL_QUEUE_DEPENDENT_TX,
         ];
         let mut indices_query = st
@@ -911,6 +992,7 @@ mod tests {
             db::view_ironwood_shard_scan_ranges(st.network()),
             db::view_ironwood_shard_unscanned_ranges(),
             db::VIEW_IRONWOOD_SHARDS_SCAN_STATE.to_owned(),
+            db::view_migration_transactions(),
             db::view_orchard_shard_scan_ranges(st.network()),
             db::view_orchard_shard_unscanned_ranges(),
             db::VIEW_ORCHARD_SHARDS_SCAN_STATE.to_owned(),
@@ -920,6 +1002,7 @@ mod tests {
             db::view_sapling_shard_unscanned_ranges(),
             db::VIEW_SAPLING_SHARDS_SCAN_STATE.to_owned(),
             db::VIEW_TRANSACTIONS.to_owned(),
+            db::VIEW_TRANSACTIONS_WITH_PENDING_MIGRATIONS.to_owned(),
             db::VIEW_TX_OUTPUTS.to_owned(),
         ];
 
@@ -935,6 +1018,76 @@ mod tests {
             let actual: String = row.get(0).unwrap();
             assert_eq!(normalize(&actual), normalize(&expected_views[expected_idx]));
             expected_idx += 1;
+        }
+    }
+
+    /// The pool-migration store's canonical DDL and the schema the migrations actually leave behind
+    /// are the same schema.
+    ///
+    /// They are written twice on purpose: `orchard_ironwood_migration_tables` is published, so it
+    /// creates its tables from a frozen copy of the DDL it shipped with — down to naming the
+    /// transfer ordinal `tx_id`, which `orchard_ironwood_migration_unsatisfiability` then renames —
+    /// while the store's DDL states the shape those migrations converge on, and is what the
+    /// fixtures that build a store without running any migration create. `verify_schema` above pins
+    /// the constants compared here to the migration path, so this equates the two descriptions:
+    /// were the canonical DDL to drift, a store built by a fixture would answer questions about a
+    /// schema no wallet has.
+    #[test]
+    fn canonical_pool_migration_ddl_matches_the_migration_path() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::pool_migration::orchard_ironwood::init_migration_tables(&conn).unwrap();
+
+        let expected = [
+            (
+                "orchard_ironwood_migrations",
+                db::TABLE_ORCHARD_IRONWOOD_MIGRATIONS,
+            ),
+            (
+                "orchard_ironwood_migration_crossing_values",
+                db::TABLE_ORCHARD_IRONWOOD_MIGRATION_CROSSING_VALUES,
+            ),
+            (
+                "orchard_ironwood_migration_prep_inputs",
+                db::TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_INPUTS,
+            ),
+            (
+                "orchard_ironwood_migration_prep_outputs",
+                db::TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_OUTPUTS,
+            ),
+            (
+                "orchard_ironwood_migration_prep_direct_funding",
+                db::TABLE_ORCHARD_IRONWOOD_MIGRATION_PREP_DIRECT_FUNDING,
+            ),
+            (
+                "orchard_ironwood_migration_transactions",
+                db::TABLE_ORCHARD_IRONWOOD_MIGRATION_TRANSACTIONS,
+            ),
+            (
+                "orchard_ironwood_migration_transaction_deps",
+                db::TABLE_ORCHARD_IRONWOOD_MIGRATION_TRANSACTION_DEPS,
+            ),
+            (
+                "orchard_ironwood_migration_spend_nullifiers",
+                db::TABLE_ORCHARD_IRONWOOD_MIGRATION_SPEND_NULLIFIERS,
+            ),
+            (
+                "idx_orchard_ironwood_migration_tx_due",
+                db::INDEX_ORCHARD_IRONWOOD_MIGRATION_TX_DUE,
+            ),
+            (
+                "idx_orchard_ironwood_migrations_account",
+                db::INDEX_ORCHARD_IRONWOOD_MIGRATIONS_ACCOUNT,
+            ),
+        ];
+
+        let mut stmt = conn
+            .prepare("SELECT sql FROM sqlite_master WHERE name = ? AND sql IS NOT NULL")
+            .unwrap();
+        for (name, expected) in expected {
+            let actual: String = stmt
+                .query_row([name], |row| row.get(0))
+                .unwrap_or_else(|e| panic!("the canonical DDL creates {name}: {e}"));
+            assert_eq!(normalize_sql(&actual), normalize_sql(expected));
         }
     }
 
@@ -959,7 +1112,7 @@ mod tests {
 
     #[test]
     fn init_migrate_from_0_3_0() {
-        fn init_0_3_0<P: consensus::Parameters, CL: Clock + Clone, R: RngCore + Clone>(
+        fn init_0_3_0<P: consensus::Parameters, CL: Clock + Clone, R: Rng + Clone>(
             wdb: &mut WalletDb<rusqlite::Connection, P, CL, R>,
             extfvk: &ExtendedFullViewingKey,
             account: AccountId,
@@ -1043,11 +1196,13 @@ mod tests {
             )?;
 
             let address = encode_payment_address(
-                wdb.params.hrp_sapling_payment_address(),
+                zcash_address::constants::hrp_sapling_payment_address(wdb.params.network_type()),
                 &extfvk.default_address().1,
             );
             let extfvk = encode_extended_full_viewing_key(
-                wdb.params.hrp_sapling_extended_full_viewing_key(),
+                zcash_keys::constants::hrp_sapling_extended_full_viewing_key(
+                    wdb.params.network_type(),
+                ),
                 extfvk,
             );
             wdb.conn.execute(
@@ -1074,7 +1229,8 @@ mod tests {
 
         let seed = [0xab; 32];
         let account = AccountId::ZERO;
-        let secret_key = sapling::spending_key(&seed, db_data.params.coin_type(), account);
+        let secret_key = sapling::spending_key(&seed, db_data.params.coin_type(), account)
+            .expect("the derivation path yields a valid key");
         #[allow(deprecated)]
         let extfvk = secret_key.to_extended_full_viewing_key();
 
@@ -1187,11 +1343,13 @@ mod tests {
             )?;
 
             let address = encode_payment_address(
-                wdb.params.hrp_sapling_payment_address(),
+                zcash_address::constants::hrp_sapling_payment_address(wdb.params.network_type()),
                 &extfvk.default_address().1,
             );
             let extfvk = encode_extended_full_viewing_key(
-                wdb.params.hrp_sapling_extended_full_viewing_key(),
+                zcash_keys::constants::hrp_sapling_extended_full_viewing_key(
+                    wdb.params.network_type(),
+                ),
                 extfvk,
             );
             wdb.conn.execute(
@@ -1216,13 +1374,12 @@ mod tests {
                 BranchId::Canopy,
                 0,
                 BlockHeight::from(0),
-                #[cfg(all(zcash_unstable = "nu7", feature = "zip-233"))]
-                Zatoshis::ZERO,
                 None,
                 None,
                 None,
                 None,
             )
+            .unwrap()
             .freeze()
             .unwrap();
 
@@ -1255,7 +1412,8 @@ mod tests {
 
         let seed = [0xab; 32];
         let account = AccountId::ZERO;
-        let secret_key = sapling::spending_key(&seed, db_data.params.coin_type(), account);
+        let secret_key = sapling::spending_key(&seed, db_data.params.coin_type(), account)
+            .expect("the derivation path yields a valid key");
         #[allow(deprecated)]
         let extfvk = secret_key.to_extended_full_viewing_key();
 
@@ -1368,12 +1526,12 @@ mod tests {
                 [],
             )?;
 
-            let ufvk_str = ufvk.encode(&wdb.params);
+            let ufvk_str = ufvk.encode(&wdb.params).unwrap();
 
             // Unified addresses at the time of the addition of migrations did not contain an
             // Orchard component.
             let ua_request = UnifiedAddressRequest::unsafe_custom(Omit, Require, UA_TRANSPARENT);
-            let address_str = Address::Unified(
+            let address_str = Address::from(
                 ufvk.default_address(ua_request)
                     .expect("A valid default address exists for the UFVK")
                     .0,
@@ -1398,6 +1556,7 @@ mod tests {
                         .expect("A valid default address exists for the UFVK")
                         .0
                         .transparent()
+                        .and_then(TransparentReceiver::legacy)
                         .unwrap(),
                 )
                 .encode(&wdb.params);
@@ -1447,9 +1606,6 @@ mod tests {
     #[test]
     #[cfg(feature = "transparent-inputs")]
     fn account_produces_expected_ua_sequence() {
-        use zcash_client_backend::data_api::{AccountBirthday, AccountSource, WalletRead};
-        use zcash_primitives::block::BlockHash;
-
         let network = Network::MainNetwork;
         let data_file = NamedTempFile::new().unwrap();
         let mut db_data =
@@ -1520,7 +1676,7 @@ mod tests {
                 assert_eq!(tvua.transparent(), ua.transparent());
                 assert_eq!(tvua.sapling(), ua.sapling());
                 #[cfg(not(feature = "orchard"))]
-                assert_eq!(tv.unified_addr, ua.encode(&Network::MainNetwork));
+                assert_eq!(ua.encode(&Network::MainNetwork), tv.unified_addr);
 
                 db_data
                     .get_next_available_address(account_id, ua_request)

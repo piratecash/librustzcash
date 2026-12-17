@@ -24,6 +24,7 @@ use zcash_protocol::{
     consensus::{BlockHeight, TxIndex},
     memo::MemoBytes,
     value::{BalanceError, Zatoshis},
+    zip318::Zip318Classification,
 };
 use zip32::Scope;
 
@@ -36,8 +37,11 @@ use crate::{
 #[cfg(feature = "transparent-inputs")]
 use {
     crate::wallet::WalletTransparentOutput,
-    transparent::{address::TransparentAddress, keys::TransparentKeyScope},
-    zcash_keys::keys::{UnifiedAddressRequest, transparent::gap_limits::GapLimits},
+    transparent::address::TransparentAddress,
+    zcash_keys::keys::{
+        UnifiedAddressRequest,
+        transparent::{TransparentKeyScope, gap_limits::GapLimits},
+    },
 };
 
 #[cfg(feature = "orchard")]
@@ -88,7 +92,7 @@ impl TxMeta for Transaction {
     fn transparent_spends(&self) -> impl Iterator<Item = &OutPoint> {
         self.transparent_bundle()
             .into_iter()
-            .flat_map(|bundle| bundle.vin.iter().map(|txin| txin.prevout()))
+            .flat_map(|bundle| bundle.prevouts())
     }
 
     fn sapling_spent_note_nullifiers(&self) -> impl Iterator<Item = &::sapling::Nullifier> {
@@ -102,9 +106,7 @@ impl TxMeta for Transaction {
 
     #[cfg(feature = "orchard")]
     fn orchard_spent_note_nullifiers(&self) -> impl Iterator<Item = &::orchard::note::Nullifier> {
-        self.orchard_bundle()
-            .into_iter()
-            .flat_map(|bundle| bundle.actions().iter().map(|action| action.nullifier()))
+        self.orchard_nullifiers()
     }
 
     #[cfg(feature = "orchard")]
@@ -280,14 +282,13 @@ pub trait LowLevelWalletRead {
         target_height: Option<TargetHeight>,
     ) -> Result<Option<WalletTransparentOutput<Self::AccountId>>, Self::Error>;
 
-    /// Returns the vector of transactions in the wallet that spend the transparent outputs of the
-    /// referenced transaction, but for which the amount of fee paid is unknown. This should
-    /// include conflicted transactions and transactions that have expired without having been
-    /// mined.
+    /// Returns the transactions that spend a transparent output of the referenced transaction,
+    /// for which the fee is unknown and the raw transaction data is available.
     ///
-    /// This is used as part of [`wallet::store_decrypted_tx`] to allow downstream transactions'
-    /// fee amounts to be updated once the value of all their inputs are known.
-    fn get_txs_spending_transparent_outputs_of(
+    /// Conflicted transactions, and transactions that expired without being mined, are included.
+    /// [`wallet::store_decrypted_tx`] uses this to set the fees of these transactions once the
+    /// values of all their inputs are known.
+    fn get_unknown_fee_spenders_of(
         &self,
         tx_ref: Self::TxRef,
     ) -> Result<Vec<(Self::TxRef, Transaction)>, Self::Error>;
@@ -334,12 +335,34 @@ pub trait LowLevelWalletRead {
     ) -> Result<Option<Self::Account>, Self::Error>;
 }
 
+/// An error returned by [`LowLevelWalletWrite::put_block_meta`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum PutBlockMetaError<E> {
+    /// The wallet data store already holds a block at the given height with a different hash.
+    /// The chain has reorganized below the wallet's scanned range.
+    HashMismatch {
+        /// The hash that the wallet data store holds at the given height.
+        stored: BlockHash,
+    },
+    /// The wallet data store failed.
+    Storage(E),
+}
+
 /// A capability trait that provides low-level wallet write operations. These operations are used
 /// to provide standard implementations for certain [`WalletWrite`] trait methods.
 ///
 /// [`WalletWrite`]: super::WalletWrite
+// Clippy 1.101 ignores the `too_many_arguments` allow on `put_block_meta`, a method with
+// `#[cfg]` parameters, and requires the allow on the trait.
+#[allow(clippy::too_many_arguments)]
 pub trait LowLevelWalletWrite: LowLevelWalletRead {
     /// Add metadata about a block to the wallet data store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PutBlockMetaError::HashMismatch`], and stores nothing, if the wallet data store
+    /// already holds a block at `block_height` whose hash is not `block_hash`.
     #[allow(clippy::too_many_arguments)]
     fn put_block_meta(
         &mut self,
@@ -352,7 +375,7 @@ pub trait LowLevelWalletWrite: LowLevelWalletRead {
         #[cfg(feature = "orchard")] orchard_action_count: u32,
         #[cfg(feature = "orchard")] ironwood_commitment_tree_size: u32,
         #[cfg(feature = "orchard")] ironwood_action_count: u32,
-    ) -> Result<(), Self::Error>;
+    ) -> Result<(), PutBlockMetaError<Self::Error>>;
 
     /// Add metadata about a transaction to the wallet data store.
     fn put_tx_meta(
@@ -384,10 +407,36 @@ pub trait LowLevelWalletWrite: LowLevelWalletRead {
 
     /// Updates transaction metadata to reflect that the given transaction status has been
     /// observed.
+    ///
+    /// For [`TransactionStatus::Mined`], the mined height must be the height of a block on the main chain. If it is above the
+    /// wallet's chain tip, the wallet's chain tip becomes that height, and the wallet treats the
+    /// blocks above the previous chain tip as not yet scanned.
     fn set_transaction_status(
         &mut self,
         txid: TxId,
         status: TransactionStatus,
+    ) -> Result<(), Self::Error>;
+
+    /// Records how a transaction classifies against [ZIP 318], so that a wallet can label a
+    /// migration transaction in its history without consulting a migration plan.
+    ///
+    /// A store persists this rather than recomputing it, because the evidence it rests on is only
+    /// all present at once while the transaction is being decrypted. A store that has not been
+    /// given a classification for a transaction MUST report it as
+    /// [`Zip318Classification::Unknown`] rather than as
+    /// [`Nonconforming`](Zip318Classification::Nonconforming): the two mean "we never looked" and
+    /// "we looked and it is not one", and presenting the first as the second asserts a judgement
+    /// the wallet has not made.
+    ///
+    /// This is called at most once per transaction. Every input to the classification is fixed by
+    /// the time a transaction is decrypted, so the value never needs revisiting; in particular it
+    /// does not depend on the mined height, which would otherwise make it change under the store.
+    ///
+    /// [ZIP 318]: https://zips.z.cash/zip-0318
+    fn put_zip318_classification(
+        &mut self,
+        tx_ref: Self::TxRef,
+        classification: Zip318Classification,
     ) -> Result<(), Self::Error>;
 
     /// Adds information about a received Sapling note to the wallet, or updates any existing
@@ -519,17 +568,50 @@ pub trait LowLevelWalletWrite: LowLevelWalletRead {
         nfs: &[(TxIndex, TxId, Vec<::orchard::note::Nullifier>)],
     ) -> Result<(), Self::Error>;
 
-    /// Removes tracked nullifiers that are no longer needed for spend detection.
+    /// Causes the given transparent spends to be tracked by the wallet.
     ///
-    /// This function prunes nullifiers that were recorded at block heights less than
-    /// `(fully_scanned_height - pruning_depth)`, where `fully_scanned_height` is the height
-    /// of the wallet's fully scanned chain state. These nullifiers are no longer needed because
-    /// any notes they could have spent would have already been discovered during scanning.
+    /// This is the transparent counterpart of the `track_block_*_nullifiers` methods
+    /// ([`track_block_sapling_nullifiers`](Self::track_block_sapling_nullifiers) and its Orchard
+    /// and Ironwood equivalents), and exists for the same reason: a transparent output created
+    /// in a block range the wallet has not yet scanned cannot be recognized as its own at the
+    /// time its spend is observed, so the spending transaction must be recorded against the
+    /// outpoint and resolved if the output is later discovered.
+    ///
+    /// The spending transactions here are in general not transactions the wallet stores, so an
+    /// implementation must be able to record them without a corresponding transaction record; for
+    /// space efficiency it may use the combination of block height and index within the block
+    /// instead of the txid, as for the nullifier maps. Entries are removed by
+    /// [`prune_tracked_spends`](Self::prune_tracked_spends).
+    ///
+    /// # Parameters
+    /// - `block_height`: The height of the block containing the spending transactions.
+    /// - `spends`: A slice of tuples, where each tuple contains:
+    ///   - The index of the transaction within the block.
+    ///   - The transaction ID of the transaction effecting the spends.
+    ///   - The outpoints spent by that transaction's transparent inputs that do not spend any
+    ///     output the wallet already knows of.
+    #[cfg(feature = "transparent-inputs")]
+    fn track_block_transparent_spends(
+        &mut self,
+        block_height: BlockHeight,
+        spends: &[(TxIndex, TxId, Vec<OutPoint>)],
+    ) -> Result<(), Self::Error>;
+
+    /// Removes tracked spends that are no longer needed for spend detection.
+    ///
+    /// This function prunes the entries recorded by
+    /// [`track_block_sapling_nullifiers`](Self::track_block_sapling_nullifiers) and its
+    /// per-pool counterparts, and by
+    /// [`track_block_transparent_spends`](Self::track_block_transparent_spends), that were
+    /// recorded at block heights less than `(fully_scanned_height - pruning_depth)`, where
+    /// `fully_scanned_height` is the height of the wallet's fully scanned chain state. These
+    /// entries are no longer needed because any wallet output they could have spent would
+    /// already have been discovered during scanning.
     ///
     /// # Parameters
     /// - `pruning_depth`: The number of blocks below the fully scanned height at which to
-    ///   prune tracked nullifiers.
-    fn prune_tracked_nullifiers(&mut self, pruning_depth: u32) -> Result<(), Self::Error>;
+    ///   prune tracked spends.
+    fn prune_tracked_spends(&mut self, pruning_depth: u32) -> Result<(), Self::Error>;
 
     /// Records information about a transaction output that your wallet created, from the constituent
     /// properties of that output.
@@ -573,6 +655,32 @@ pub trait LowLevelWalletWrite: LowLevelWalletRead {
         observation_height: BlockHeight,
         known_unspent: bool,
     ) -> Result<(Self::AccountId, Option<TransparentKeyScope>), Self::Error>;
+
+    /// Records the transparent addresses that the given transaction's transparent data names,
+    /// including addresses the wallet does not control.
+    ///
+    /// The wallet's recognition of a transaction is the join of its stored transaction data with
+    /// its address book. Checking a transaction against the book at the moment the transaction
+    /// is stored maintains only one side of that join; this method maintains the other, by
+    /// keeping the involvement durable so that an address added later can be checked against it.
+    ///
+    /// `tx_ref` must name a transaction that the wallet has determined to involve it: the
+    /// observations of a transaction with no wallet involvement are unbounded in number and
+    /// carry no information the wallet can act on.
+    ///
+    /// Each observation is keyed by `tx_ref` together with the direction and index reported by
+    /// [`TransparentAddressObservation`], and an implementation MUST record it as an idempotent
+    /// upsert on that key. A transaction may be observed repeatedly and at differing fidelity —
+    /// compact block data yields output observations only, full transaction data yields both
+    /// directions — so any order of calls must converge to the same recorded state.
+    ///
+    /// [`TransparentAddressObservation`]: crate::wallet::TransparentAddressObservation
+    #[cfg(feature = "transparent-inputs")]
+    fn put_transparent_address_observations(
+        &mut self,
+        tx_ref: Self::TxRef,
+        observations: &[crate::wallet::TransparentAddressObservation],
+    ) -> Result<(), Self::Error>;
 
     /// Updates the backing store to indicate that the UTXO referred to by `outpoint` is spent
     /// in the transaction referenced by `spent_in_tx`.
@@ -618,6 +726,15 @@ pub trait LowLevelWalletWrite: LowLevelWalletRead {
         dependent_tx_ref: Option<Self::TxRef>,
     ) -> Result<(), Self::Error>;
 
+    /// Adds a [`TransactionDataRequest::GetStatus`] request for a transaction whose mined status
+    /// cannot be learned through ordinary compact-block scanning.
+    ///
+    /// The request intent must remain durable while the transaction is mined, so that it becomes
+    /// active again if a chain rewind un-mines the transaction.
+    ///
+    /// [`TransactionDataRequest::GetStatus`]: super::TransactionDataRequest
+    fn queue_tx_status(&mut self, txid: TxId) -> Result<(), Self::Error>;
+
     /// Adds a [`TransactionDataRequest::TransactionsInvolvingAddress`] request to the transaction
     /// data request queue. When the transparent output of `tx_ref` at output index `output_index`
     /// (which must have been received at `receiving_address`) is detected as having been spent,
@@ -650,8 +767,9 @@ pub trait LowLevelWalletWrite: LowLevelWalletRead {
         d_tx: &super::DecryptedTransaction<Transaction, Self::AccountId>,
     ) -> Result<(), Self::Error>;
 
-    /// Deletes all [`TransactionDataRequest::Enhancement`] requests for the given transaction ID
-    /// from the transaction data request queue.
+    /// Deletes the [`TransactionDataRequest::Enhancement`] request for the given transaction ID
+    /// from the transaction data request queue, without removing any durable status-observation
+    /// intent for the transaction.
     ///
     /// [`TransactionDataRequest::Enhancement`]: super::TransactionDataRequest
     fn delete_retrieval_queue_entries(&mut self, txid: TxId) -> Result<(), Self::Error>;
@@ -902,6 +1020,57 @@ impl<AccountId: Copy> ReceivedShieldedOutput
             Some(Scope::Internal)
         } else {
             Some(Scope::External)
+        }
+    }
+}
+
+#[cfg(all(test, feature = "transparent-inputs"))]
+mod tests {
+    use transparent::{
+        address::Script,
+        bundle::{Authorized, Bundle, OutPoint, TxIn, pq},
+    };
+    use zcash_primitives::transaction::TransactionData;
+    use zcash_protocol::{
+        consensus::{BlockHeight, BranchId},
+        value::{ZatBalance, Zatoshis},
+    };
+
+    use super::TxMeta;
+
+    #[test]
+    fn transparent_spends_include_pq_in_legacy_first_order() {
+        let legacy = OutPoint::new([1; 32], 0);
+        let pq = OutPoint::new([2; 32], 0);
+        for include_legacy in [false, true] {
+            let bundle = Bundle::from_parts(
+                include_legacy
+                    .then(|| TxIn::from_parts(legacy.clone(), Script::default(), 0))
+                    .into_iter()
+                    .collect(),
+                vec![],
+                vec![pq::Input::new(pq.clone(), Script::default(), 0).unwrap()],
+                vec![],
+                Authorized,
+            );
+            let tx = TransactionData::from_parts_v7(
+                BranchId::Nu8,
+                0,
+                BlockHeight::from_u32(100),
+                ZatBalance::zero(),
+                |_| Some(Zatoshis::ZERO),
+                Zatoshis::ZERO,
+                Zatoshis::ZERO,
+                Some(bundle),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .freeze()
+            .unwrap();
+            let expected = include_legacy.then_some(&legacy).into_iter().chain([&pq]);
+            assert!(tx.transparent_spends().eq(expected));
         }
     }
 }
