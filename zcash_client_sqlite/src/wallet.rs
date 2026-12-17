@@ -3971,6 +3971,7 @@ pub(crate) fn store_transaction_to_be_sent<P: consensus::Parameters>(
                 sapling::mark_sapling_note_spent(conn, tx_ref, spend.nullifier())?;
         }
     }
+    #[cfg_attr(not(feature = "orchard"), allow(clippy::never_loop))]
     for _nullifier in sent_tx.tx().orchard_nullifiers() {
         #[cfg(feature = "orchard")]
         {

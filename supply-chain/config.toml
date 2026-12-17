@@ -1173,7 +1173,15 @@ version = "0.7.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.secp256k1]]
+version = "0.29.100"
+criteria = "safe-to-deploy"
+
+[[exemptions.secp256k1]]
 version = "0.33.1"
+criteria = "safe-to-deploy"
+
+[[exemptions.secp256k1-sys]]
+version = "0.10.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.secp256k1-sys]]
